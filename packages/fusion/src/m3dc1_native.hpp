@@ -103,10 +103,11 @@ pcms::LO LocateInElementTriangles(
 /// source's) and locates their (R, Z) projection in the M3DC1NativeMesh's
 /// triangles. CreateFunction creates the fields of `source` on its 2D mesh,
 /// axisymmetric or of one toroidal mode (linear runs): the scalar quantities
-/// Fusion-IO 1.x reads as one stored field (poloidal flux and its normalized
-/// form, pressures but the main ion's, densities, temperatures, resistivity,
-/// radiation, bootstrap-current terms), with Gradient and Hessian, and the
-/// magnetic field, as physical cylindrical components. Quantities() lists
+/// of Fusion-IO 1.x's M3D-C1 reader (poloidal flux and its normalized form,
+/// pressures, densities, temperatures, resistivity, radiation,
+/// bootstrap-current terms), with Gradient and Hessian, and its vectors
+/// (electric and magnetic field, vector potential, current density, fluid
+/// velocity) as physical cylindrical components. Quantities() lists
 /// those whose stored fields the file has; times and series are `wrapped`'s.
 /// @param source an M3D-C1 source
 /// @param wrapped the Fusion-IO 1.x source of `source`

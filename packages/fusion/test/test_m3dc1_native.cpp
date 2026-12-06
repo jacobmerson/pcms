@@ -379,6 +379,108 @@ TEST_CASE("Native M3D-C1 magnetic field matches Fusion-IO 1.x")
   }
 }
 
+TEST_CASE("Native M3D-C1 vectors match Fusion-IO 1.x")
+{
+  using pcms::fusion::Part;
+  auto oracle = pcms::fusion::detail::OpenFusionIOSource(
+    pcms::fusion::Format::M3DC1, M3DC1File);
+  const auto native = pcms::fusion::Open(pcms::fusion::Format::M3DC1, M3DC1File,
+                                         pcms::fusion::Evaluation::Native);
+  const auto points = InsideElements(*oracle->DomainMesh(), NumPoints);
+  // the equilibrium, the n = 2 perturbation of time slices 0 and 1 (scaled,
+  // shifted), and the total
+  const pcms::fusion::Options cases[] = {
+    {.part = Part::Equilibrium},
+    {.timeslice = 0, .part = Part::Perturbed},
+    {.timeslice = 1,
+     .part = Part::Perturbed,
+     .linear_scale = 100.,
+     .phase = 0.3},
+    {.timeslice = 1, .linear_scale = 100., .phase = 0.7}};
+  for (const Quantity quantity :
+       {Quantity::ElectricField, Quantity::VectorPotential,
+        Quantity::CurrentDensity, Quantity::FluidVelocity}) {
+    for (size_t n = 0; n < std::size(cases); ++n) {
+      CAPTURE(pcms::fusion::Name(quantity), n);
+      const auto& options = cases[n];
+      const auto function = native->CreateFunction(quantity, options);
+      REQUIRE(function.GetLayout().GetNumComponents() == 3);
+      REQUIRE(function.GetData().GetValueBasis().variance ==
+              pcms::values::Vector);
+      REQUIRE_FALSE(
+        function.GetSpace().Supports(DifferentialOperator::Gradient));
+      const auto field =
+        oracle->GetField(quantity, FusionIOOptions(oracle->Get(), options));
+      RequireClose(EvaluateAt(function, points.rpz),
+                   FusionIOValues<3>(*field, points), 1e-10);
+    }
+  }
+}
+
+TEST_CASE("Native M3D-C1 main ion pressure matches Fusion-IO 1.x")
+{
+  using pcms::fusion::Part;
+  auto oracle = pcms::fusion::detail::OpenFusionIOSource(
+    pcms::fusion::Format::M3DC1, M3DC1File);
+  auto& m3dc1 = dynamic_cast<m3dc1_source&>(oracle->Get());
+  const auto native = pcms::fusion::Open(pcms::fusion::Format::M3DC1, M3DC1File,
+                                         pcms::fusion::Evaluation::Native);
+  const auto points = InsideElements(*oracle->DomainMesh(), NumPoints);
+  const auto ion = pcms::fusion::Species::MainIon;
+  const auto electron = pcms::fusion::Species::Electron;
+  const pcms::fusion::Options cases[] = {
+    {.part = Part::Equilibrium, .species = ion},
+    {.timeslice = 1,
+     .part = Part::Perturbed,
+     .species = ion,
+     .linear_scale = 3.,
+     .phase = 0.3},
+    {.timeslice = 1, .species = ion, .linear_scale = 100.}};
+  for (size_t n = 0; n < std::size(cases); ++n) {
+    CAPTURE(n);
+    auto options = cases[n];
+    const auto pi = native->CreateFunction(Quantity::Pressure, options);
+    const auto field = oracle->GetField(
+      Quantity::Pressure, FusionIOOptions(oracle->Get(), options));
+    RequireClose(EvaluateAt(pi, points.rpz), FusionIOValues<1>(*field, points),
+                 1e-10);
+    // 1.x has no derivatives of it: those of the total less the electron
+    // pressure
+    const auto total = oracle->GetField(
+      Quantity::TotalPressure, FusionIOOptions(oracle->Get(), options));
+    options.species = electron;
+    const auto pe = oracle->GetField(Quantity::Pressure,
+                                     FusionIOOptions(oracle->Get(), options));
+    auto gradient = FusionIOValues<3>(*total, points, true);
+    const auto pe_gradient = FusionIOValues<3>(*pe, points, true);
+    for (size_t i = 0; i < gradient.size(); ++i) {
+      for (size_t c = 0; c < 3; ++c) {
+        gradient[i][c] -= pe_gradient[i][c];
+      }
+    }
+    RequireClose(EvaluateAt(pi, points.rpz, DifferentialOperator::Gradient),
+                 gradient, 1e-8);
+  }
+  // the Hessian of the scaled, shifted perturbation
+  const auto pi = native->CreateFunction(Quantity::Pressure, cases[1]);
+  auto shifted = points;
+  for (size_t i = 0; i < shifted.elements.size(); ++i) {
+    shifted.rpz[3 * i + 1] -= 0.3;
+  }
+  const Real factor = 3. * m3dc1.p0;
+  auto hessian =
+    FusionIOHessian(*m3dc1.file.load_field("P", 1), shifted, factor);
+  const auto pe_hessian =
+    FusionIOHessian(*m3dc1.file.load_field("Pe", 1), shifted, factor);
+  for (size_t i = 0; i < hessian.size(); ++i) {
+    for (size_t c = 0; c < 9; ++c) {
+      hessian[i][c] -= pe_hessian[i][c];
+    }
+  }
+  RequireClose(EvaluateAt(pi, points.rpz, DifferentialOperator::Hessian),
+               hessian, 1e-8);
+}
+
 TEST_CASE("Native M3D-C1 sums match the sums of their terms")
 {
   using pcms::fusion::Part;
@@ -420,6 +522,39 @@ TEST_CASE("Native M3D-C1 sums match the sums of their terms")
               values, EvaluateAt(pcms::fusion::CreateSum(
                                    Quantity::MagneticField, terms_of(wrapped)),
                                  points.rpz)) < 1e-10);
+  }
+  SECTION("the other vectors")
+  {
+    for (const Quantity quantity :
+         {Quantity::ElectricField, Quantity::VectorPotential,
+          Quantity::CurrentDensity, Quantity::FluidVelocity}) {
+      CAPTURE(pcms::fusion::Name(quantity));
+      const auto values =
+        EvaluateAt(pcms::fusion::CreateSum(quantity, terms), points.rpz);
+      REQUIRE(MaxColumnRelativeDifference(
+                values, EvaluateTermsAt(quantity, terms, points.rpz)) < 1e-12);
+      REQUIRE(MaxColumnRelativeDifference(
+                values,
+                EvaluateAt(pcms::fusion::CreateSum(quantity, terms_of(wrapped)),
+                           points.rpz)) < 1e-10);
+    }
+  }
+  SECTION("main ion pressure")
+  {
+    auto ion_terms = terms;
+    for (auto& term : ion_terms) {
+      term.options.species = pcms::fusion::Species::MainIon;
+    }
+    const auto sum = pcms::fusion::CreateSum(Quantity::Pressure, ion_terms);
+    for (const auto op :
+         {DifferentialOperator::Value, DifferentialOperator::Gradient,
+          DifferentialOperator::Hessian}) {
+      CAPTURE(static_cast<int>(op));
+      REQUIRE(MaxColumnRelativeDifference(EvaluateAt(sum, points.rpz, op),
+                                          EvaluateTermsAt(Quantity::Pressure,
+                                                          ion_terms, points.rpz,
+                                                          op)) < 1e-12);
+    }
   }
   SECTION("scalars, their gradients and Hessians")
   {
@@ -517,15 +652,6 @@ TEST_CASE("Native M3D-C1 sources refuse what they do not evaluate")
     ContainsSubstring("only M3D-C1"));
   const auto native = pcms::fusion::Open(pcms::fusion::Format::M3DC1, M3DC1File,
                                          pcms::fusion::Evaluation::Native);
-  REQUIRE_THROWS_WITH(
-    native->CreateFunction(Quantity::Pressure,
-                           {.part = pcms::fusion::Part::Equilibrium,
-                            .species = pcms::fusion::Species::MainIon}),
-    ContainsSubstring("not evaluated natively"));
-  REQUIRE_THROWS_WITH(
-    native->CreateFunction(Quantity::CurrentDensity),
-    ContainsSubstring("not evaluated natively; open the source with "
-                      "Evaluation::FusionIO"));
   // as the wrapped source, quantities the source does not provide
   REQUIRE_THROWS_WITH(native->CreateFunction(Quantity::Alpha),
                       ContainsSubstring("is not a quantity of this source"));
@@ -590,7 +716,9 @@ TEST_CASE("Native M3D-C1 sources list what they create")
                        Quantity::TotalPressure, Quantity::PoloidalFlux,
                        Quantity::PoloidalFluxNorm, Quantity::Resistivity,
                        Quantity::Pressure, Quantity::Density,
-                       Quantity::Temperature, Quantity::MagneticField});
+                       Quantity::Temperature, Quantity::ElectricField,
+                       Quantity::VectorPotential, Quantity::MagneticField,
+                       Quantity::CurrentDensity, Quantity::FluidVelocity});
 }
 
 TEST_CASE("M3D-C1 sources are evaluated natively by default")

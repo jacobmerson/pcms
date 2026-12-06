@@ -34,7 +34,11 @@ needs Fusion-IO 1.x.
 kernels on the file's mesh and coefficients, on the device) when it can (a 2D
 mesh, and `PCMS_FUSION_ENABLE_NATIVE`), and every other source with Fusion-IO
 1.x. Pass `Evaluation::FusionIO` to evaluate an M3D-C1 source with 1.x, e.g.
-for what native evaluation does not provide (its errors say so).
+for what native evaluation does not provide (its errors say so): native
+sources evaluate 1.x's M3D-C1 scalars (with `Gradient` and `Hessian`) and
+vectors (`Value`; 1.x also provides the gradients of the magnetic field and
+vector potential), and `Quantities()` lists those whose stored fields the
+file has.
 `fio_trace` does the same; `-wrapped` selects 1.x.
 
 ## Value bases

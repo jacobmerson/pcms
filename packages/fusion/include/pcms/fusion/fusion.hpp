@@ -208,12 +208,13 @@ enum class Evaluation
   /// by Kokkos kernels on the device, from the file's mesh and coefficients
   /// as Fusion-IO 1.x reads them: M3D-C1 sources with a 2D mesh, whose
   /// fields are axisymmetric or of one toroidal mode (linear runs). The
-  /// scalar quantities stored as one field (with gradients and Hessians) and
-  /// the magnetic field are evaluated at (R, phi, Z) points, as with
-  /// FusionIO, in the same bases (see Source::CreateFunction: gradients in
-  /// natural, Hessians in physical cylindrical components). CreateFunction
-  /// throws for the quantities and options it does not evaluate natively;
-  /// open the source with FusionIO for those.
+  /// scalar quantities (with gradients and Hessians) and the vector
+  /// quantities (values) of 1.x's M3D-C1 reader are evaluated at
+  /// (R, phi, Z) points, as with FusionIO, in the same bases (see
+  /// Source::CreateFunction: gradients in natural, Hessians in physical
+  /// cylindrical components). Quantities() lists those whose stored fields
+  /// the file has. CreateFunction throws for the quantities and options it
+  /// does not evaluate natively; open the source with FusionIO for those.
   Native
 };
 

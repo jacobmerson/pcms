@@ -261,7 +261,11 @@ NativeField SumFields(const std::vector<ScaledField>& terms)
 enum class NativeKind
 {
   Scalar,
-  MagneticField
+  MagneticField,
+  ElectricField,
+  VectorPotential,
+  CurrentDensity,
+  FluidVelocity
 };
 
 /// Stored fields per native quantity, at most.
@@ -277,6 +281,17 @@ constexpr int NumSlots = 3;
 /// (r = R for toroidal files, 1 otherwise; with ifprime, f is f' and its R
 /// and Z derivatives replace those), each term of the perturbation times
 /// linfac and the equilibrium's psi and I terms added, times factor (B0).
+/// The other vectors follow their m3dc1_fio_field's eval alike:
+/// - electric field (E_R, E_PHI, E_Z): the stored components;
+/// - vector potential (psi, -, f): A_R = r df/dZ, A_phi = psi / r,
+///   A_Z = -r df/dR - log_term ln(r);
+/// - current density (psi, I, f):
+///   J_R   =  d2psi/dRdphi / r^2 - dI/dZ / r - d3f/dZdphi2 / r
+///   J_phi = -(d2psi/dR2 + d2psi/dZ2) / r + dpsi/dR / r^2 (toroidal)
+///   J_Z   =  d2psi/dZdphi / r^2 + dI/dR / r + d3f/dRdphi2 / r
+///   (with ifprime, f' and d2f'/dZdphi, d2f'/dRdphi);
+/// - fluid velocity (phi, V, chi): V_R = -dphi/dZ r + dchi/dR / r^2,
+///   V_phi = V r, V_Z = dphi/dR r + dchi/dZ / r^2.
 /// Fields are evaluated at the point's phi minus the phase.
 struct NativeQuantity
 {
@@ -292,6 +307,8 @@ struct NativeQuantity
   Real factor = 1.;
   Real phase = 0.;
   bool toroidal = true;
+  /// the vector potential's B_T R_0 of the equilibrium (toroidal files)
+  Real log_term = 0.;
 };
 
 /// A native quantity as field data; PCMS holds no values.
@@ -603,6 +620,82 @@ void EvaluateNative(const NativeQuantity& q, int order, const Out& out,
         }
         return;
       }
+      if (q.kind != NativeKind::Scalar) {
+        const Real r = q.toroidal ? R : 1.;
+        Real a[3] = {0., 0., 0.};
+        if (q.kind == NativeKind::ElectricField) {
+          for (int c = 0; c < 3; ++c) {
+            EvaluateField(q.fields[c], e, xi, eta, co, sn, phi, 0, v1, p1, pp1);
+            a[c] = q.linfac * v1[0];
+            if (!q.equilibria[c].Empty()) {
+              EvaluateField(q.equilibria[c], e, xi, eta, co, sn, phi, 0, v0, p0,
+                            pp0);
+              a[c] += v0[0];
+            }
+          }
+        } else if (q.kind == NativeKind::VectorPotential) {
+          EvaluateField(q.fields[0], e, xi, eta, co, sn, phi, 0, v1, p1, pp1);
+          a[1] = q.linfac * v1[0] / r;
+          if (!q.fields[2].Empty()) {
+            EvaluateField(q.fields[2], e, xi, eta, co, sn, phi, 1, v1, p1, pp1);
+            a[0] = q.linfac * r * v1[2];
+            a[2] = -q.linfac * r * v1[1];
+          }
+          if (eqsub) {
+            EvaluateField(q.equilibria[0], e, xi, eta, co, sn, phi, 0, v0, p0,
+                          pp0);
+            a[1] += v0[0] / r;
+          }
+          if (q.log_term != 0.) {
+            a[2] -= q.log_term * Kokkos::log(r);
+          }
+        } else if (q.kind == NativeKind::CurrentDensity) {
+          EvaluateField(q.fields[0], e, xi, eta, co, sn, phi, 2, v1, p1, pp1);
+          a[0] = q.linfac * p1[1] / (r * r);
+          a[2] = q.linfac * p1[2] / (r * r);
+          a[1] = -q.linfac * (v1[3] + v1[5]) / r;
+          if (q.toroidal) {
+            a[1] += q.linfac * v1[1] / (r * r);
+          }
+          EvaluateField(q.fields[1], e, xi, eta, co, sn, phi, 1, v1, p1, pp1);
+          a[0] -= q.linfac * v1[2] / r;
+          a[2] += q.linfac * v1[1] / r;
+          if (!q.fields[2].Empty()) {
+            EvaluateField(q.fields[2], e, xi, eta, co, sn, phi, 1, v1, p1, pp1);
+            a[0] -= q.linfac * (q.fprime ? p1[2] : pp1[2]) / r;
+            a[2] += q.linfac * (q.fprime ? p1[1] : pp1[1]) / r;
+          }
+          if (eqsub) {
+            EvaluateField(q.equilibria[0], e, xi, eta, co, sn, phi, 2, v0, p0,
+                          pp0);
+            a[0] += p0[1] / (r * r);
+            a[2] += p0[2] / (r * r);
+            a[1] -= (v0[3] + v0[5]) / r;
+            if (q.toroidal) {
+              a[1] += v0[1] / (r * r);
+            }
+            EvaluateField(q.equilibria[1], e, xi, eta, co, sn, phi, 1, v0, p0,
+                          pp0);
+            a[0] -= v0[2] / r;
+            a[2] += v0[1] / r;
+          }
+        } else {
+          // the fluid velocity, whose equilibrium replaces the perturbation
+          // (see M3DC1NativeSource::Build)
+          EvaluateField(q.fields[0], e, xi, eta, co, sn, phi, 1, v1, p1, pp1);
+          a[0] = -q.linfac * v1[2] * r;
+          a[2] = q.linfac * v1[1] * r;
+          EvaluateField(q.fields[1], e, xi, eta, co, sn, phi, 0, v1, p1, pp1);
+          a[1] = q.linfac * v1[0] * r;
+          EvaluateField(q.fields[2], e, xi, eta, co, sn, phi, 1, v1, p1, pp1);
+          a[0] += q.linfac * v1[1] / (r * r);
+          a[2] += q.linfac * v1[2] / (r * r);
+        }
+        for (int c = 0; c < 3; ++c) {
+          out(i, c) = a[c] * q.factor;
+        }
+        return;
+      }
       EvaluateField(q.fields[0], e, xi, eta, co, sn, phi, order, v1, p1, pp1);
       if (eqsub) {
         EvaluateField(q.equilibria[0], e, xi, eta, co, sn, phi, order, v0, p0,
@@ -718,8 +811,8 @@ private:
 };
 
 /// The native quantities with `num_components` components on an
-/// M3DC1Geometry: scalars (with Gradient and Hessian), or the magnetic field
-/// (Value only).
+/// M3DC1Geometry: scalars (with Gradient and Hessian), or vectors (Value
+/// only).
 class M3DC1NativeSpace final : public FunctionSpace
 {
 public:
@@ -1023,6 +1116,7 @@ public:
       sum.fprime = q.fprime;
       sum.toroidal = q.toroidal;
       sum.offset += scale * q.offset;
+      sum.log_term += scale * q.log_term;
     }
     for (int k = 0; k < NumSlots; ++k) {
       sum.fields[k] = SumFields(slots[k]);
@@ -1051,7 +1145,13 @@ private:
       throw NotNative(quantity);
     }
     const Definition& d = *definition;
-    const ResolvedOptions resolved = Resolve(options, d.equilibrium_only);
+    ResolvedOptions resolved = Resolve(options, d.equilibrium_only);
+    const bool fluid_velocity = d.kind == NativeKind::FluidVelocity;
+    if (fluid_velocity && resolved.eqsub) {
+      // m3dc1_fluid_velocity::eval assigns, rather than adds, the
+      // equilibrium's terms: with eqsub it is the equilibrium's velocity
+      resolved = {.time = -1};
+    }
     NativeQuantity q;
     q.kind = d.kind;
     for (int k = 0; k < NumSlots; ++k) {
@@ -1069,9 +1169,13 @@ private:
     if (d.flux_norm) {
       std::tie(q.factor, q.offset) = FluxNorm(options);
     }
-    q.phase = options.phase.value_or(0.);
+    // m3dc1_fluid_velocity::eval ignores the phase
+    q.phase = fluid_velocity ? 0. : options.phase.value_or(0.);
     q.fprime = m3dc1_->ifprime != 0;
     q.toroidal = m3dc1_->itor == 1;
+    if (d.kind == NativeKind::VectorPotential && resolved.eqsub && q.toroidal) {
+      q.log_term = m3dc1_->bzero * m3dc1_->rzero;
+    }
     return q;
   }
 
@@ -1178,11 +1282,15 @@ private:
         return d;
       }
       case Quantity::TotalPressure: return scalar("P", s.p0);
-      case Quantity::Pressure:
+      case Quantity::Pressure: {
         if (electron) {
           return scalar("Pe", s.p0);
         }
-        break;
+        // m3dc1_pi_field: the total less the electron pressure
+        Definition d = scalar("P", s.p0);
+        d.fields[0].push_back({"Pe", -1.});
+        return d;
+      }
       case Quantity::Density:
         if (electron && s.version < 23) {
           return scalar("den", s.n0 * s.z_ion);
@@ -1207,14 +1315,44 @@ private:
       case Quantity::BootstrapCurrentL32: return scalar("Jbs_L32", 1.);
       case Quantity::BootstrapCurrentL34: return scalar("Jbs_L34", 1.);
       case Quantity::BootstrapCurrentAlpha: return scalar("Jbs_alpha", 1.);
-      case Quantity::MagneticField: {
+      case Quantity::MagneticField:
+      case Quantity::CurrentDensity: {
         Definition d;
-        d.kind = NativeKind::MagneticField;
+        d.kind = quantity == Quantity::MagneticField
+                   ? NativeKind::MagneticField
+                   : NativeKind::CurrentDensity;
         d.fields[0] = {{"psi"}};
         d.fields[1] = {{"I"}};
         d.fields[2] = {{s.ifprime != 0 ? "fp" : "f"}};
         d.toroidal_slot = 2;
-        d.factor = s.B0;
+        d.factor = quantity == Quantity::MagneticField ? s.B0 : s.J0;
+        return d;
+      }
+      case Quantity::VectorPotential: {
+        Definition d;
+        d.kind = NativeKind::VectorPotential;
+        d.fields[0] = {{"psi"}};
+        d.fields[2] = {{"f"}};
+        d.toroidal_slot = 2;
+        d.factor = s.B0 * s.L0;
+        return d;
+      }
+      case Quantity::ElectricField: {
+        Definition d;
+        d.kind = NativeKind::ElectricField;
+        d.fields[0] = {{"E_R"}};
+        d.fields[1] = {{"E_PHI"}};
+        d.fields[2] = {{"E_Z"}};
+        d.factor = s.Phi0 / s.L0;
+        return d;
+      }
+      case Quantity::FluidVelocity: {
+        Definition d;
+        d.kind = NativeKind::FluidVelocity;
+        d.fields[0] = {{"phi"}};
+        d.fields[1] = {{"V"}};
+        d.fields[2] = {{"chi"}};
+        d.factor = s.v0;
         return d;
       }
       default: break;
