@@ -1,25 +1,23 @@
-#include <catch2/catch_test_macros.hpp>
-#include <catch2/generators/catch_generators.hpp>
-#include <catch2/matchers/catch_matchers_floating_point.hpp>
-#include <catch2/matchers/catch_matchers_string.hpp>
-#include <Kokkos_Core.hpp>
-#include <Omega_h_mesh.hpp>
-#include <pcms/fusion/fusion.hpp>
-#include <pcms/utility/coordinate_systems/cylindrical.hpp>
-#include <pcms/backends/omega_h/omega_h.hpp>
-#include <pcms/field/query_points.hpp>
 #include "fusion_io_source.hpp"
 #include "fusion_io_space.hpp"
 #include "m3dc1_native.hpp"
 #include "test_utils.hpp"
+#include <Kokkos_Core.hpp>
+#include <Omega_h_mesh.hpp>
 #include <algorithm>
 #include <array>
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+#include <catch2/matchers/catch_matchers_floating_point.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 #include <cmath>
-#include <cstdlib>
+#include <limits>
 #include <memory>
 #include <numbers>
-#include <limits>
-#include <optional>
+#include <pcms/backends/omega_h/omega_h.hpp>
+#include <pcms/field/query_points.hpp>
+#include <pcms/fusion/fusion.hpp>
+#include <pcms/utility/coordinate_systems/cylindrical.hpp>
 #include <random>
 #include <string>
 #include <vector>
@@ -630,59 +628,11 @@ TEST_CASE("M3D-C1 evaluators declare their bases")
   }
 }
 
-TEST_CASE("Native M3D-C1 searches find the same elements")
-{
-  auto oracle = pcms::fusion::detail::OpenFusionIOSource(
-    pcms::fusion::Format::M3DC1, M3DC1File);
-  const auto points = InsideElements(*oracle->DomainMesh(), NumPoints, 777);
-  const pcms::fusion::Options options{.timeslice = 1, .linear_scale = 100.};
-  const char* selected = std::getenv("PCMS_FUSION_NATIVE_SEARCH");
-  const std::optional<std::string> previous =
-    selected != nullptr ? std::optional<std::string>(selected) : std::nullopt;
-  // per search: psi, its gradient and B at the points
-  std::vector<std::array<Kokkos::View<Real**, pcms::HostMemorySpace>, 3>>
-    results;
-  for (const char* search : {"omega_h", "candidate_map"}) {
-    CAPTURE(search);
-    REQUIRE(setenv("PCMS_FUSION_NATIVE_SEARCH", search, 1) == 0);
-    REQUIRE((pcms::fusion::detail::SelectedNativeSearch() ==
-             pcms::fusion::detail::NativeSearch::OmegaH) ==
-            (std::string(search) == "omega_h"));
-    const auto native = pcms::fusion::Open(
-      pcms::fusion::Format::M3DC1, M3DC1File, pcms::fusion::Evaluation::Native);
-    const auto psi = native->CreateFunction(Quantity::PoloidalFlux, options);
-    const auto b = native->CreateFunction(Quantity::MagneticField, options);
-    results.push_back(
-      {EvaluateAt(psi, points.rpz),
-       EvaluateAt(psi, points.rpz, DifferentialOperator::Gradient),
-       EvaluateAt(b, points.rpz)});
-  }
-  REQUIRE((previous ? setenv("PCMS_FUSION_NATIVE_SEARCH", previous->c_str(), 1)
-                    : unsetenv("PCMS_FUSION_NATIVE_SEARCH")) == 0);
-  // the points are inside their elements: the same element, the same values
-  for (size_t q = 0; q < 3; ++q) {
-    const auto& a = results[0][q];
-    const auto& c = results[1][q];
-    REQUIRE(a.extent(0) == c.extent(0));
-    REQUIRE(a.extent(1) == c.extent(1));
-    for (size_t i = 0; i < a.extent(0); ++i) {
-      for (size_t k = 0; k < a.extent(1); ++k) {
-        CAPTURE(q, i, k);
-        REQUIRE(a(i, k) == c(i, k));
-      }
-    }
-  }
-}
-
-TEST_CASE("Element corners and edges are found by the CandidateMap search")
+TEST_CASE("Element corners and edges are found by the native search")
 {
   auto oracle = pcms::fusion::detail::OpenFusionIOSource(
     pcms::fusion::Format::M3DC1, M3DC1File);
   const m3dc1_mesh& mesh = *oracle->DomainMesh();
-  const char* selected = std::getenv("PCMS_FUSION_NATIVE_SEARCH");
-  const std::optional<std::string> previous =
-    selected != nullptr ? std::optional<std::string>(selected) : std::nullopt;
-  REQUIRE(setenv("PCMS_FUSION_NATIVE_SEARCH", "candidate_map", 1) == 0);
   // the corners and edge midpoints of every element, where neighbours'
   // single-precision frames leave gaps
   RandomPoints points;
@@ -706,8 +656,6 @@ TEST_CASE("Element corners and edges are found by the CandidateMap search")
   // every point is found (ERROR would throw), and the C1 field is continuous
   // across the elements, up to the frames' precision
   const auto values = EvaluateAt(psi, points.rpz);
-  REQUIRE((previous ? setenv("PCMS_FUSION_NATIVE_SEARCH", previous->c_str(), 1)
-                    : unsetenv("PCMS_FUSION_NATIVE_SEARCH")) == 0);
   const auto field = oracle->GetField(
     Quantity::PoloidalFlux, FusionIOOptions(oracle->Get(), equilibrium));
   RequireClose(values, FusionIOValues<1>(*field, points), 1e-6);
@@ -730,47 +678,38 @@ TEST_CASE("Native M3D-C1 rebinds reuse the binding")
   // one point outside the domain
   auto outside = moved;
   outside.rpz[0] = 100.;
-  const char* selected = std::getenv("PCMS_FUSION_NATIVE_SEARCH");
-  const std::optional<std::string> previous =
-    selected != nullptr ? std::optional<std::string>(selected) : std::nullopt;
-  for (const char* search : {"omega_h", "candidate_map"}) {
-    CAPTURE(search);
-    REQUIRE(setenv("PCMS_FUSION_NATIVE_SEARCH", search, 1) == 0);
-    const auto native = pcms::fusion::Open(
-      pcms::fusion::Format::M3DC1, M3DC1File, pcms::fusion::Evaluation::Native);
-    const auto psi = native->CreateFunction(
-      Quantity::PoloidalFlux,
-      pcms::fusion::Options{.part = pcms::fusion::Part::Equilibrium});
-    const auto geometry = native->GetGeometry();
-    pcms::QueryPoints query(geometry, {pcms::OutOfBoundsMode::FILL,
-                                       std::numeric_limits<Real>::quiet_NaN()});
-    // the binding of the last Locate, still alive if Locate reused it
-    std::weak_ptr<const pcms::BoundPoints> bound;
-    for (const RandomPoints* points :
-         std::array<const RandomPoints*, 4>{&first, &moved, &outside, &moved}) {
-      const auto coords = pcms::fusion::test::CreateDeviceCoordinateView(
-        points->rpz, geometry->GetCoordinateSystem(), 3);
-      const bool rebind = query.Bound() != nullptr;
-      query.Locate(coords.coordinate_view);
-      if (rebind) {
-        REQUIRE(bound.lock() == query.Bound());
-      }
-      bound = query.Bound();
-      const auto missing = points == &outside ? 1 : 0;
-      REQUIRE(static_cast<int>(query.Bound()->MissingPoints().extent(0)) ==
-              missing);
-      // the values of a new bind of the points (but the outside one)
-      const auto host = pcms::CopyToHost(query.Evaluate(psi));
-      const auto values = host.GetValues();
-      const auto expected =
-        EvaluateAt(psi, (points == &outside ? moved : *points).rpz);
-      REQUIRE(std::isnan(values(0, 0)) == (missing == 1));
-      for (size_t i = missing; i < expected.extent(0); ++i) {
-        CAPTURE(i);
-        REQUIRE(values(i, 0) == expected(i, 0));
-      }
+  const auto native = pcms::fusion::Open(pcms::fusion::Format::M3DC1, M3DC1File,
+                                         pcms::fusion::Evaluation::Native);
+  const auto psi = native->CreateFunction(
+    Quantity::PoloidalFlux,
+    pcms::fusion::Options{.part = pcms::fusion::Part::Equilibrium});
+  const auto geometry = native->GetGeometry();
+  pcms::QueryPoints query(geometry, {pcms::OutOfBoundsMode::FILL,
+                                     std::numeric_limits<Real>::quiet_NaN()});
+  // the binding of the last Locate, still alive if Locate reused it
+  std::weak_ptr<const pcms::BoundPoints> bound;
+  for (const RandomPoints* points :
+       std::array<const RandomPoints*, 4>{&first, &moved, &outside, &moved}) {
+    const auto coords = pcms::fusion::test::CreateDeviceCoordinateView(
+      points->rpz, geometry->GetCoordinateSystem(), 3);
+    const bool rebind = query.Bound() != nullptr;
+    query.Locate(coords.coordinate_view);
+    if (rebind) {
+      REQUIRE(bound.lock() == query.Bound());
+    }
+    bound = query.Bound();
+    const auto missing = points == &outside ? 1 : 0;
+    REQUIRE(static_cast<int>(query.Bound()->MissingPoints().extent(0)) ==
+            missing);
+    // the values of a new bind of the points (but the outside one)
+    const auto host = pcms::CopyToHost(query.Evaluate(psi));
+    const auto values = host.GetValues();
+    const auto expected =
+      EvaluateAt(psi, (points == &outside ? moved : *points).rpz);
+    REQUIRE(std::isnan(values(0, 0)) == (missing == 1));
+    for (size_t i = missing; i < expected.extent(0); ++i) {
+      CAPTURE(i);
+      REQUIRE(values(i, 0) == expected(i, 0));
     }
   }
-  REQUIRE((previous ? setenv("PCMS_FUSION_NATIVE_SEARCH", previous->c_str(), 1)
-                    : unsetenv("PCMS_FUSION_NATIVE_SEARCH")) == 0);
 }

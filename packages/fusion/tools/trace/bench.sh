@@ -58,6 +58,4 @@ for p in ${LINES:-4000 40000}; do
       mpirun -np "$NP" "$FIO" "${A[@]}" -timing
   fi
   run "native-$p" "$FIO" "${A[@]}" -native -timing
-  run "native-omegah-$p" env PCMS_FUSION_NATIVE_SEARCH=omega_h \
-    "$FIO" "${A[@]}" -native -timing
 done

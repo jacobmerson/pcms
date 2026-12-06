@@ -49,13 +49,6 @@ if(PCMS_FUSION_TEST_SOURCES)
     target_link_libraries(pcms_fusion_tests PRIVATE Omega_h::omega_h)
   endif()
   add_test(NAME pcms_fusion_tests COMMAND pcms_fusion_tests)
-  if(PCMS_FUSION_ENABLE_NATIVE AND PCMS_FUSION_TEST_DATA_DIR)
-    # the M3D-C1 tests again with the native binds on the Omega_h geometry
-    add_test(NAME pcms_fusion_tests_omega_h_search
-             COMMAND pcms_fusion_tests "Native M3D-C1*,M3D-C1*")
-    set_tests_properties(pcms_fusion_tests_omega_h_search
-                         PROPERTIES ENVIRONMENT PCMS_FUSION_NATIVE_SEARCH=omega_h)
-  endif()
 endif()
 
 if(TARGET fio_trace AND PCMS_FUSION_TEST_DATA_DIR)

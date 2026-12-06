@@ -25,20 +25,6 @@ namespace pcms::fusion::detail
 
 class FusionIOSource;
 
-/// How native M3D-C1 binds locate the points' (R, Z) in the elements.
-enum class NativeSearch
-{
-  /// containment in the elements' triangles, built from their frames, among
-  /// the candidates of a pcms::CandidateMap
-  CandidateMap,
-  /// the search of the Omega_h geometry of the merged mesh
-  OmegaH
-};
-
-/// The search of new native M3D-C1 binds: OmegaH if the environment variable
-/// PCMS_FUSION_NATIVE_SEARCH is "omega_h", else CandidateMap.
-[[nodiscard]] NativeSearch SelectedNativeSearch();
-
 /// The (R, Z) mesh of an M3D-C1 file as an Omega_h triangle mesh, its PCMS
 /// geometry (CylindricalRZ) and the element frames.
 ///
