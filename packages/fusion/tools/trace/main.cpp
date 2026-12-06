@@ -102,8 +102,8 @@ void ForEach(const char* label, size_t n, const Functor& functor)
 struct PhaseTimes
 {
   bool fence = false;
-  double upload = 0, locate = 0, evaluate = 0, integrate = 0, download = 0,
-         output = 0;
+  double upload = 0, locate = 0, evaluate = 0, integrate = 0, crossings = 0,
+         download = 0, output = 0;
 
   /// Runs `work`, adding its time to `phase`.
   template <typename Work>
@@ -485,9 +485,11 @@ private:
   void Puncture(Real pl, Output& output)
   {
     if (psi_norm_points_) {
-      const auto& psi_norm = *field_.psi_norm;
-      psi_norm_points_->Locate(Coordinates(psi_norm_system_, crossing_));
-      psi_norm_points_->Evaluate(psi_norm, Values(psi_norm, psi_));
+      times.Time(times.crossings, [&]() {
+        const auto& psi_norm = *field_.psi_norm;
+        psi_norm_points_->Locate(Coordinates(psi_norm_system_, crossing_));
+        psi_norm_points_->Evaluate(psi_norm, Values(psi_norm, psi_));
+      });
     }
     times.Time(times.download, [&]() {
       PunctureRows(crossing_, crossed_, psi_, psi_norm_points_.has_value(),
@@ -689,6 +691,7 @@ bool ParseCommandLine(int argc, char* argv[], Parameters& p,
 
 int Run(int argc, char* argv[], int rank, int size)
 {
+  const auto setup_start = std::chrono::steady_clock::now();
   Parameters p;
   std::vector<TraceSource> sources;
   if (!ParseCommandLine(argc, argv, p, sources)) {
@@ -745,6 +748,8 @@ int Run(int argc, char* argv[], int rank, int size)
   FieldLines tracer(field, p, period);
   tracer.times.fence = p.timing;
   const auto start = std::chrono::steady_clock::now();
+  const double setup =
+    std::chrono::duration<double>(start - setup_start).count();
   tracer.Integrate(lines, p.phi0, p.pout && output ? &*output : nullptr);
   const double seconds =
     std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
@@ -758,9 +763,11 @@ int Run(int argc, char* argv[], int rank, int size)
               << " s evaluating the field ("
               << 1e9 * field / std::max(1L, tracer.evaluations)
               << " ns per point), " << seconds << " s integrating\n"
-              << "rank " << rank << ": " << t.upload << " s upload, "
+              << "rank " << rank << ": " << setup
+              << " s setup (opening the sources), " << t.upload << " s upload, "
               << t.locate << " s locate, " << t.evaluate << " s evaluate, "
-              << t.integrate << " s RK4 updates, " << t.download
+              << t.integrate << " s RK4 updates, " << t.crossings
+              << " s normalized flux at the crossings, " << t.download
               << " s download, " << t.output << " s output" << std::endl;
   }
 
