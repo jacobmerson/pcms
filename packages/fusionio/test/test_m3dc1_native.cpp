@@ -605,3 +605,41 @@ TEST_CASE("Native M3D-C1 searches find the same elements")
     }
   }
 }
+
+TEST_CASE("Element corners and edges are found by the CandidateMap search")
+{
+  auto oracle =
+    fusionio::detail::OpenFusionIOSource(fusionio::Format::M3DC1, M3DC1File);
+  const m3dc1_mesh& mesh = *oracle->DomainMesh();
+  const char* selected = std::getenv("FUSIONIO_NATIVE_SEARCH");
+  const std::optional<std::string> previous =
+    selected != nullptr ? std::optional<std::string>(selected) : std::nullopt;
+  REQUIRE(setenv("FUSIONIO_NATIVE_SEARCH", "candidate_map", 1) == 0);
+  // the corners and edge midpoints of every element, where neighbours'
+  // single-precision frames leave gaps
+  RandomPoints points;
+  for (int e = 0; e < mesh.nelms; ++e) {
+    const auto c = Corners(mesh, e);
+    for (int k = 0; k < 3; ++k) {
+      const auto& a = c[k];
+      const auto& b = c[(k + 1) % 3];
+      for (const std::array<Real, 2>& x :
+           {a, std::array<Real, 2>{(a[0] + b[0]) / 2, (a[1] + b[1]) / 2}}) {
+        points.rpz.insert(points.rpz.end(), {x[0], 0.4, x[1]});
+        points.elements.push_back(e);
+      }
+    }
+  }
+  const auto native = fusionio::Open(fusionio::Format::M3DC1, M3DC1File,
+                                     fusionio::Evaluation::Native);
+  const fusionio::Options equilibrium{.part = fusionio::Part::Equilibrium};
+  const auto psi = native->CreateFunction(Quantity::PoloidalFlux, equilibrium);
+  // every point is found (ERROR would throw), and the C1 field is continuous
+  // across the elements, up to the frames' precision
+  const auto values = EvaluateAt(psi, points.rpz);
+  REQUIRE((previous ? setenv("FUSIONIO_NATIVE_SEARCH", previous->c_str(), 1)
+                    : unsetenv("FUSIONIO_NATIVE_SEARCH")) == 0);
+  const auto field = oracle->GetField(
+    Quantity::PoloidalFlux, FusionIOOptions(oracle->Get(), equilibrium));
+  RequireClose(values, FusionIOValues<1>(*field, points), 1e-6);
+}

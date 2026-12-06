@@ -92,9 +92,11 @@ public:
     return candidates_;
   }
 
-  /// Distance from an element's edges within which a point is in it: the
-  /// Omega_h geometry's search tolerance, or the environment variable
-  /// FUSIONIO_NATIVE_SEARCH_TOLERANCE.
+  /// Distance from an element's edges within which a point is in it: 1e-4 of
+  /// the smallest element's a + b + c (as the merge tolerance and 1.x's
+  /// m3dc1_mesh::is_in_element_local; it covers the gaps between neighbours
+  /// whose single-precision frames do not quite meet), or the environment
+  /// variable FUSIONIO_NATIVE_SEARCH_TOLERANCE.
   [[nodiscard]] pcms::Real SearchTolerance() const noexcept
   {
     return tolerance_;

@@ -135,6 +135,6 @@ so with `-p 1` to `-p 8` every stage is a few tiny kernels; use many lines
 Knobs (internal, for comparisons only): `FUSIONIO_NATIVE_SEARCH=omega_h`
 selects the Omega_h geometry's search for new binds (default: the
 CandidateMap search); `FUSIONIO_NATIVE_SEARCH_TOLERANCE=<distance>` the
-CandidateMap search's tolerance (default 1e-12, the Omega_h geometry's);
+CandidateMap search's tolerance (default 1e-4 of the smallest element's a + b + c, as 1.x);
 `FUSIONIO_BENCH_POINTS`, `FUSIONIO_BENCH_NATIVE_ONLY=1` the benchmark's batch
 size and rows.

@@ -820,10 +820,17 @@ std::vector<std::array<Real, 2>> FrameCorners(const m3dc1_mesh& m3dc1)
 }
 
 /// The search tolerance of native binds, see M3DC1NativeMesh::SearchTolerance.
-Real NativeSearchTolerance()
+Real NativeSearchTolerance(const m3dc1_mesh& m3dc1)
 {
   const char* tolerance = std::getenv("FUSIONIO_NATIVE_SEARCH_TOLERANCE");
-  return tolerance != nullptr ? std::stod(tolerance) : SearchOptions{}.tolerance;
+  if (tolerance != nullptr) {
+    return std::stod(tolerance);
+  }
+  Real smallest = m3dc1.a[0] + m3dc1.b[0] + m3dc1.c[0];
+  for (int e = 0; e < m3dc1.nelms; ++e) {
+    smallest = std::min(smallest, m3dc1.a[e] + m3dc1.b[e] + m3dc1.c[e]);
+  }
+  return 1e-4 * smallest;
 }
 
 /// The elements of an M3D-C1 mesh as triangles of their frames' corners, and
@@ -1230,7 +1237,7 @@ M3DC1NativeMesh::M3DC1NativeMesh(const m3dc1_mesh& mesh)
     mesh_(BuildMesh(*library_, mesh)),
     geometry_(omega_h::CreateGeometry(*mesh_, csys::CreateCylindricalRZ())),
     period_(mesh.period),
-    tolerance_(NativeSearchTolerance())
+    tolerance_(NativeSearchTolerance(mesh))
 {
   std::tie(triangles_, candidates_) = BinTriangles(mesh, tolerance_);
   const auto n = static_cast<size_t>(mesh.nelms);
