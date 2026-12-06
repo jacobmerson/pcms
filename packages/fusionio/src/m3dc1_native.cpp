@@ -1,6 +1,7 @@
 #include "m3dc1_native.hpp"
 #include "fusion_io_source.hpp"
 #include "host_evaluation.hpp"
+#include "quantity.hpp"
 #include "pcms/backends/omega_h/omega_h.hpp"
 #include "pcms/utility/coordinate_systems/cylindrical.hpp"
 #include "pcms/utility/memory_spaces.hpp"

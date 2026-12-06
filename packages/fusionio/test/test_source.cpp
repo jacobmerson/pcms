@@ -4,6 +4,7 @@
 #include <fusionio/fusionio.hpp>
 #include <pcms/field/query_points.hpp>
 #include <pcms/utility/coordinate_systems/cylindrical.hpp>
+#include "quantity.hpp"
 #include "test_utils.hpp"
 #include <algorithm>
 #include <numbers>
@@ -48,18 +49,18 @@ TEST_CASE("fusionio quantity names are Fusion-IO's")
 
 TEST_CASE("fusionio quantities are primal, with units where known")
 {
-  const auto b = fusionio::Metadata(Quantity::MagneticField);
+  const auto b = fusionio::detail::Metadata(Quantity::MagneticField);
   REQUIRE(b.name == "magnetic field");
   REQUIRE(b.duality == pcms::Duality::Primal);
   const auto b_units =
-    fusionio::QuantityBasis(Quantity::MagneticField,
+    fusionio::detail::QuantityBasis(Quantity::MagneticField,
                             pcms::csys::CreateCylindricalRThetaZ())
       .units;
   REQUIRE(b_units.has_value());
   REQUIRE(b_units->ToString() == pcms::Units::Parse("T").ToString());
-  REQUIRE(fusionio::Metadata(Quantity::PoloidalFlux).duality ==
+  REQUIRE(fusionio::detail::Metadata(Quantity::PoloidalFlux).duality ==
           pcms::Duality::Primal);
-  REQUIRE_FALSE(fusionio::QuantityBasis(Quantity::PoloidalFlux, nullptr).units);
+  REQUIRE_FALSE(fusionio::detail::QuantityBasis(Quantity::PoloidalFlux, nullptr).units);
 }
 
 TEST_CASE("fusionio::Open describes an M3D-C1 source")
@@ -109,10 +110,8 @@ TEST_CASE("fusionio::Open functions share the source's geometry")
   query.Locate(coords.coordinate_view);
   for (const auto* f : {&b, &psi}) {
     const int n = f->GetLayout().GetNumComponents();
-    Kokkos::View<Real**, pcms::DeviceMemorySpace> out("out", 2, n);
-    query.Evaluate(*f, fusionio::test::TagLike(*f, out));
-    const auto shared =
-      Kokkos::create_mirror_view_and_copy(pcms::HostMemorySpace(), out);
+    const auto host = pcms::CopyToHost(query.Evaluate(*f));
+    const auto shared = host.GetValues();
     const auto separate = EvaluateAt(*f, M3DC1Points);
     for (size_t i = 0; i < 2; ++i) {
       for (int c = 0; c < n; ++c) {
@@ -197,10 +196,8 @@ TEST_CASE("fusionio functions fill points outside the domain on request")
     REQUIRE(filled.extent(0) == 1);
     REQUIRE(filled(0) == 1);
 
-    Kokkos::View<Real**, pcms::DeviceMemorySpace> out("out", 3, 3);
-    evaluator->Evaluate(b, fusionio::test::TagLike<Real>(b, out));
-    const auto values =
-      Kokkos::create_mirror_view_and_copy(pcms::HostMemorySpace(), out);
+    const auto host = pcms::CopyToHost(evaluator->Evaluate(b));
+    const auto values = host.GetValues();
     const auto expected = EvaluateAt(b, {1.6, 0.1, 0.2, 2.0, 2.5, -0.4});
     for (size_t c = 0; c < 3; ++c) {
       REQUIRE(values(0, c) == expected(0, c));

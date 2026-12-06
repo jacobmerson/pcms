@@ -1,4 +1,4 @@
-#include "fusionio/fusionio.hpp"
+#include "quantity.hpp"
 #include <pcms/utility/assert.hpp>
 #include <algorithm>
 #include <iterator>
@@ -68,6 +68,9 @@ std::string_view Name(Quantity quantity)
   return Entry(quantity).name;
 }
 
+namespace detail
+{
+
 pcms::FieldMetadata Metadata(Quantity quantity)
 {
   const QuantityEntry& entry = Entry(quantity);
@@ -80,8 +83,7 @@ pcms::ValueBasis QuantityBasis(
   pcms::ValueBasis basis;
   // the vectors follow the scalars in Quantity
   if (quantity >= Quantity::ElectricField) {
-    basis = {std::move(system), pcms::ComponentScaling::Physical,
-             pcms::values::Vector};
+    basis = pcms::ValueBasis::PhysicalVector(std::move(system));
   }
   const auto units = Entry(quantity).units;
   if (!units.empty()) {
@@ -89,5 +91,7 @@ pcms::ValueBasis QuantityBasis(
   }
   return basis;
 }
+
+} // namespace detail
 
 } // namespace fusionio

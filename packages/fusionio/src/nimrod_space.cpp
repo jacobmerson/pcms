@@ -1,6 +1,7 @@
 #include "nimrod_space.hpp"
 #include "host_evaluation.hpp"
 #include "nimeval.hpp"
+#include "quantity.hpp"
 #include <unistd.h>
 #include <algorithm>
 #include <array>
@@ -519,7 +520,7 @@ public:
       basis.units.reset();
     }
     return space->CreateFunction<Real>(
-      fusionio::Metadata(quantity),
+      Metadata(quantity),
       std::make_unique<NimrodFieldData>(
         NimrodQuantity{source_, name,
                        NimevalPart(options.part.value_or(Part::Total))},

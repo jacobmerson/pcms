@@ -3,6 +3,7 @@
 #include "host_evaluation.hpp"
 #ifdef FUSIONIO_ENABLE_NATIVE
 #include "m3dc1_native.hpp"
+#include "quantity.hpp"
 #endif
 #include <algorithm>
 #include <map>

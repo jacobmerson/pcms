@@ -9,6 +9,8 @@
 #include <pcms/utility/coordinate_view.hpp>
 #include <pcms/field/field.hpp>
 #include <pcms/field/function_space.hpp>
+#include <pcms/field/point_evaluator.hpp>
+#include <pcms/field/value_array.hpp>
 #include <pcms/field/value_view.hpp>
 #include <pcms/geometry/geometry.hpp>
 #include <pcms/utility/arrays.hpp>
@@ -91,20 +93,15 @@ inline std::shared_ptr<const pcms::BoundPoints> Bind(
 inline Kokkos::View<Real**, HostMemorySpace> EvaluateWith(
   const pcms::PointEvaluator<Real>& evaluator, const pcms::Field<Real>& field)
 {
-  const auto stored = field.GetData().GetValueBasis();
-  const auto basis = evaluator.OutputBasis(stored);
-  int columns = field.GetLayout().GetNumComponents();
-  for (int i = stored.Rank(); i < basis.Rank(); ++i) {
-    columns *= basis.system->Dimension();
+  const auto values = pcms::CopyToHost(evaluator.Evaluate(field));
+  const auto from = values.GetValues();
+  Kokkos::View<Real**, HostMemorySpace> host("host", from.extent(0),
+                                             from.extent(1));
+  for (size_t i = 0; i < host.extent(0); ++i) {
+    for (size_t c = 0; c < host.extent(1); ++c) {
+      host(i, c) = from(i, c);
+    }
   }
-  Kokkos::View<Real**, DeviceMemorySpace> out("out", evaluator.NumPoints(),
-                                              columns);
-  evaluator.Evaluate(field, pcms::ValueView<Real, DeviceMemorySpace>(
-                              basis, pcms::MakeRank2View(out)));
-  // the device layout may differ from the host's (LayoutLeft on CUDA)
-  Kokkos::View<Real**, HostMemorySpace> host("host", out.extent(0),
-                                             out.extent(1));
-  pcms::DeepCopyMismatchLayouts(host, out);
   return host;
 }
 

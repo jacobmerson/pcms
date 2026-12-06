@@ -3,6 +3,7 @@
 #include <pcms/utility/coordinate_view.hpp>
 #include <pcms/field/function_space.hpp>
 #include <pcms/field/query_points.hpp>
+#include <pcms/field/value_array.hpp>
 #include <pcms/field/value_view.hpp>
 #include <pcms/utility/arrays.hpp>
 #include <pcms/utility/memory_spaces.hpp>
@@ -61,13 +62,8 @@ public:
     const auto& geometry = function_.GetSpace().GetGeometry();
     query_.Locate(pcms::CoordinateView<pcms::DeviceMemorySpace>(
       geometry->GetCoordinateSystem(), pcms::MakeRank2View(points)));
-    const auto stored = function_.GetData().GetValueBasis();
-    Kokkos::View<Real**, pcms::DeviceMemorySpace> values("values", n,
-                                                         num_components_);
-    query_.Evaluate(function_, pcms::ValueView<Real, pcms::DeviceMemorySpace>(
-                                 stored, pcms::MakeRank2View(values)));
-    const auto host_values =
-      Kokkos::create_mirror_view_and_copy(pcms::HostMemorySpace(), values);
+    const auto host_array = pcms::CopyToHost(query_.Evaluate(function_));
+    const auto host_values = host_array.GetValues();
     for (size_t k = 0; k < n; ++k) {
       for (size_t c = 0; c < num_components_; ++c) {
         values_[k * num_components_ + c] = host_values(k, c);
@@ -76,18 +72,12 @@ public:
     if (!gradient_) {
       return;
     }
-    Kokkos::View<Real**, pcms::DeviceMemorySpace> gradients("gradients", n, 3);
-    query_.Evaluate(function_,
-                    pcms::ValueView<Real, pcms::DeviceMemorySpace>(
-                      // the gradient of a scalar: coordinate derivatives,
-                      // as 1.x's eval_deriv
-                      pcms::ValueBasis{geometry->GetCoordinateSystem(),
-                                       pcms::ComponentScaling::Natural,
-                                       pcms::values::Covector},
-                      pcms::MakeRank2View(gradients)),
-                    pcms::DifferentialOperator::Gradient);
-    const auto host_gradients =
-      Kokkos::create_mirror_view_and_copy(pcms::HostMemorySpace(), gradients);
+    // the gradient of a scalar: coordinate derivatives, as 1.x's eval_deriv
+    pcms::ValueArray<Real, pcms::DeviceMemorySpace> gradients(
+      pcms::ValueBasis::NaturalCovector(geometry->GetCoordinateSystem()), n, 3);
+    query_.Evaluate(function_, gradients, pcms::DifferentialOperator::Gradient);
+    const auto host_gradient_array = pcms::CopyToHost(gradients);
+    const auto host_gradients = host_gradient_array.GetValues();
     for (size_t k = 0; k < n; ++k) {
       gradients_[k] = {host_gradients(k, 0), host_gradients(k, 1),
                        host_gradients(k, 2)};

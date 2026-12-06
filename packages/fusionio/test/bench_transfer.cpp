@@ -112,13 +112,12 @@ void BenchmarkFio(
     query.Locate(coords.coordinate_view);
     return query.Bound()->NumPoints();
   };
-  Kokkos::View<Real**, DeviceMemorySpace> out(
-    "out", points.size() / 3, function.GetLayout().GetNumComponents());
+  auto out = query.CreateOutput(function);
   BENCHMARK(name + ": " + label + " evaluate")
   {
-    query.Evaluate(function, fusionio::test::TagLike<Real>(function, out));
+    query.Evaluate(function, out);
     Kokkos::fence();
-    return out.data()[0];
+    return out.GetValues().data_handle()[0];
   };
 }
 

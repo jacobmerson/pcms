@@ -446,10 +446,8 @@ TEST_CASE("Native M3D-C1 points outside the domain")
     moved_points.rpz, geometry->GetCoordinateSystem(), 3);
   query.Locate(moved.coordinate_view);
   REQUIRE(query.Bound().get() == storage);
-  Kokkos::View<Real**, pcms::DeviceMemorySpace> out("out", 4, 1);
-  query.Evaluate(psi, fusionio::test::TagLike(psi, out));
-  const auto rebound =
-    Kokkos::create_mirror_view_and_copy(pcms::HostMemorySpace(), out);
+  const auto host = pcms::CopyToHost(query.Evaluate(psi));
+  const auto rebound = host.GetValues();
   const auto fresh = EvaluateAt(psi, moved_points.rpz);
   for (size_t k = 0; k < 4; ++k) {
     REQUIRE(rebound(k, 0) == fresh(k, 0));
@@ -520,4 +518,46 @@ TEST_CASE("M3D-C1 phi outside [0, period) wraps as in Fusion-IO 1.x")
   const auto expected = FusionIOValues<3>(*field, wrapped_points);
   RequireClose(at_wrapped, expected, 1e-10);
   RequireClose(at_outside, expected, 1e-10);
+}
+
+TEST_CASE("M3D-C1 evaluators declare their bases")
+{
+  const auto evaluation = GENERATE(fusionio::Evaluation::FusionIO,
+                                   fusionio::Evaluation::Native);
+  const bool native = evaluation == fusionio::Evaluation::Native;
+  CAPTURE(native);
+  const auto source =
+    fusionio::Open(fusionio::Format::M3DC1, M3DC1File, evaluation);
+  const auto& system = source->GetGeometry()->GetCoordinateSystem();
+  const auto bound =
+    fusionio::test::Bind(*source->GetGeometry(), {1.7, 0.3, 0.1});
+  const auto psi = source->CreateFunction(
+    Quantity::PoloidalFlux, {.part = fusionio::Part::Equilibrium});
+  const auto b = source->CreateFunction(
+    Quantity::MagneticField, {.part = fusionio::Part::Equilibrium});
+  const auto basis_of = [&](const pcms::Function<Real>& f,
+                            DifferentialOperator op) {
+    return f.GetSpace().CreatePointEvaluator<Real>(bound, op)->OutputBasis(f);
+  };
+  const auto same = [](pcms::ValueBasis actual, pcms::ValueBasis expected) {
+    // units are the quantity's, compared elsewhere
+    actual.units.reset();
+    expected.units.reset();
+    return actual == expected;
+  };
+  REQUIRE(same(basis_of(psi, DifferentialOperator::Value),
+               pcms::ValueBasis::Scalar()));
+  REQUIRE(same(basis_of(b, DifferentialOperator::Value),
+               pcms::ValueBasis::PhysicalVector(system)));
+  // gradients: natural components (d/dR, d/dphi, d/dZ), as 1.x's eval_deriv
+  REQUIRE(same(basis_of(psi, DifferentialOperator::Gradient),
+               pcms::ValueBasis::NaturalCovector(system)));
+  if (native) {
+    // Hessians: physical components, rank-2 covariant
+    REQUIRE(same(basis_of(psi, DifferentialOperator::Hessian),
+                 pcms::ValueBasis{system, pcms::ComponentScaling::Physical,
+                                  pcms::VarianceSignature{
+                                    pcms::Variance::Covariant,
+                                    pcms::Variance::Covariant}}));
+  }
 }

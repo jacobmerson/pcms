@@ -20,6 +20,22 @@ the names in the last column and fails for one that was not built.
 Without `WRAPPED`, `Open` throws and `fio_trace` is not built; nothing else
 needs Fusion-IO 1.x.
 
+## Value bases
+
+Points are (R, phi, Z) (`CylindricalRThetaZ`, phi starting at 0 over the
+toroidal period, as 1.x). What the evaluators write
+(`PointEvaluator::OutputBasis`):
+
+| Operator | Basis |
+| --- | --- |
+| `Value` | scalar, or physical cylindrical vector components (`ValueBasis::PhysicalVector`) |
+| `Gradient` (scalars with derivatives) | natural cylindrical components (d/dR, d/dphi, d/dZ), as 1.x's `eval_deriv` (`ValueBasis::NaturalCovector`) |
+| `Hessian` (`Evaluation::Native` scalars) | physical cylindrical components, rank-2 covariant, rows and columns (R, phi, Z) |
+
+For other components ask the evaluator, e.g. a physical gradient:
+`evaluator->EvaluateInBasis(f, pcms::ValueBasis::PhysicalCovector(system))`,
+with `system = source->GetGeometry()->GetCoordinateSystem()`.
+
 ## Fusion-IO 1.x utilities
 
 The utilities of `fusion_io/isosurface.h` are free functions in

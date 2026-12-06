@@ -351,10 +351,8 @@ TEST_CASE("Fusion-IO FILL finds the points the domain probe evaluates")
     HostMemorySpace(), evaluator->FilledPoints());
   REQUIRE(std::vector<pcms::LO>(filled.data(),
                                 filled.data() + filled.extent(0)) == outside);
-  Kokkos::View<Real**, DeviceMemorySpace> out("out", n, 3);
-  evaluator->Evaluate(b, fusionio::test::TagLike(b, out));
-  const auto values =
-    Kokkos::create_mirror_view_and_copy(HostMemorySpace(), out);
+  const auto host = pcms::CopyToHost(evaluator->Evaluate(b));
+  const auto values = host.GetValues();
   for (const pcms::LO i : outside) {
     REQUIRE(values(i, 0) == Fill);
   }

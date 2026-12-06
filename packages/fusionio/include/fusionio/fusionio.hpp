@@ -87,17 +87,6 @@ enum class Quantity
 /// Fusion-IO's name for a quantity, e.g. "magnetic field".
 std::string_view Name(Quantity quantity);
 
-/// @brief The metadata of a quantity's functions: its Name and Duality::Primal.
-[[nodiscard]] pcms::FieldMetadata Metadata(Quantity quantity);
-
-/// @brief The basis of a quantity's values: physical cylindrical components
-///        for a vector, and its units where known (a source may override
-///        them).
-/// @param system the cylindrical system of a vector's components: the source
-///        geometry's, with its toroidal period
-[[nodiscard]] pcms::ValueBasis QuantityBasis(
-  Quantity quantity, std::shared_ptr<const pcms::CoordinateSystem> system);
-
 /// Which part of a field to evaluate.
 enum class Part
 {
@@ -174,10 +163,20 @@ public:
 
   /// The quantity as a function of (R, phi, Z) on GetGeometry(); it holds no
   /// values in PCMS, so it can be evaluated and used as a transfer source but
-  /// not written. Its space supports pcms::DifferentialOperator::Gradient
-  /// when the source provides the quantity's derivatives (gradients of scalar
-  /// quantities only, so far), natural components (d/dR, d/dphi, d/dZ).
-  /// Throws if the source does not provide the quantity or an option.
+  /// not written. Throws if the source does not provide the quantity or an
+  /// option.
+  ///
+  /// The bases its evaluators write (PointEvaluator::OutputBasis):
+  /// - Value: scalars, or vectors in physical cylindrical components
+  ///   (ValueBasis::PhysicalVector);
+  /// - Gradient, where the source provides derivatives (scalar quantities
+  ///   only, so far): natural cylindrical components (d/dR, d/dphi, d/dZ),
+  ///   as 1.x's eval_deriv (ValueBasis::NaturalCovector);
+  /// - Hessian (Evaluation::Native scalars): physical cylindrical components,
+  ///   rows and columns (R, phi, Z), rank-2 covariant.
+  /// Other components are obtained through the evaluator, e.g.
+  /// `evaluator->EvaluateInBasis(f, pcms::ValueBasis::PhysicalCovector(
+  /// source->GetGeometry()->GetCoordinateSystem()))` for a physical gradient.
   [[nodiscard]] virtual pcms::Function<Real> CreateFunction(
     Quantity quantity, const Options& options = {}) const = 0;
 };
@@ -192,8 +191,9 @@ enum class Evaluation
   /// fields are axisymmetric or of one toroidal mode (linear runs). The
   /// scalar quantities stored as one field (with gradients and Hessians) and
   /// the magnetic field are evaluated at (R, phi, Z) points, as with
-  /// FusionIO. CreateFunction throws for the quantities and options it does
-  /// not evaluate natively.
+  /// FusionIO, in the same bases (see Source::CreateFunction: gradients in
+  /// natural, Hessians in physical cylindrical components). CreateFunction
+  /// throws for the quantities and options it does not evaluate natively.
   Native
 };
 
