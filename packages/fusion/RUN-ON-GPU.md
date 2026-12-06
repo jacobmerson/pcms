@@ -1,8 +1,10 @@
 # Running the native M3D-C1 evaluator on a GPU
 
 Build PCMS with CUDA, Fusion-IO 1.x (host library: it reads the M3D-C1 files),
-then this package against both, and time the native rows against 1.x. The
-commands follow the self-hosted CUDA CI on SCOREC asics
+then this package against both, and time the native rows against 1.x. Build
+everything with `-DCMAKE_BUILD_TYPE=Release`: an empty `CMAKE_BUILD_TYPE`
+adds no optimization flags, and unoptimized kernels make any timing
+meaningless. The commands follow the self-hosted CUDA CI on SCOREC asics
 (`.github/workflows/self-hosted.yml`, `spack/ci/asics-cuda`: gcc 12.3,
 mpich 4.1.1, CUDA 12.1.1, A100 `cuda_arch=80`); adapt the module names
 elsewhere.
@@ -123,7 +125,31 @@ D=$W/fusion-io-src/examples/data/m3dc1
 time ./fio_trace -m3dc1 $D/C1.h5 -dR 0.05 -p 20 -t 20 -s 200 -pout 0 -qout 0 -timing
 time ./fio_trace -m3dc1 $D/C1.h5 -dR 0.05 -p 20 -t 20 -s 200 -pout 0 -qout 0 -timing -native
 PCMS_FUSION_NATIVE_SEARCH=omega_h ./fio_trace -m3dc1 $D/C1.h5 -dR 0.05 -p 20 -t 20 -s 200 -pout 0 -qout 0 -timing -native
+
+# tracer benchmark: 1000 lines, all inside the mesh, 40 transits (16004 RK4
+# stages); wrapped, native (CandidateMap search) and native (Omega_h search)
+B="-m3dc1 $D/C1.h5 -R0 1.5 -Z0 0 -dR 0.0004 -p 1000 -t 40 -s 100 -timing"
+mkdir -p wrapped native omega_h
+(cd wrapped && ../fio_trace $B)
+(cd native && ../fio_trace $B -native)
+(cd omega_h && PCMS_FUSION_NATIVE_SEARCH=omega_h ../fio_trace $B -native)
 ```
+
+With `-timing` the tracer prints, per rank, the number of point evaluations
+and the time spent locating the RK4 stages' points (`locate`), evaluating
+the field there (`evaluate`), advancing the lines (`RK4 updates`), and
+copying to and from the device (`upload`: the seeds; `download`: the
+punctures, when their buffer fills and at the end, and the lines' results).
+Each phase is fenced, so it does not absorb the device work of the one
+before. The lines stay on the device: within the step loop the host reads
+only the number of active lines, once per toroidal transit. The three runs
+must report the same number of point evaluations and lose the same lines;
+their `out<n>` and `q.out` agree to the evaluators' round-off amplified by
+the tracing (up to about 1e-4 relative after 40 transits). Use seeds
+inside the mesh to time it: with the example's `-dR 0.05 -p 1000` only
+about 23 of the 1000 seeds are inside (the mesh ends at R = 2.94); the
+others are lost in the first stage and dropped from the batch after the
+first transit, which leaves too few lines to time a GPU.
 
 What the rows measure: the points are copied to the device once, before the
 timed regions, and every benchmark fences, so the native rows are completed
