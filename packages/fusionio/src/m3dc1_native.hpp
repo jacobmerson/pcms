@@ -8,6 +8,8 @@
 
 #include "fusionio/fusionio.hpp"
 #include "pcms/geometry/geometry.hpp"
+#include "pcms/localization/candidate_map.hpp"
+#include "pcms/localization/shapes.hpp"
 #include "pcms/utility/memory_spaces.hpp"
 #include <Kokkos_Core.hpp>
 #include <Omega_h_library.hpp>
@@ -20,6 +22,20 @@ namespace fusionio::detail
 {
 
 class FusionIOSource;
+
+/// How native M3D-C1 binds locate the points' (R, Z) in the elements.
+enum class NativeSearch
+{
+  /// containment in the elements' triangles, built from their frames, among
+  /// the candidates of a pcms::CandidateMap
+  CandidateMap,
+  /// the search of the Omega_h geometry of the merged mesh
+  OmegaH
+};
+
+/// The search of new native M3D-C1 binds: OmegaH if the environment variable
+/// FUSIONIO_NATIVE_SEARCH is "omega_h", else CandidateMap.
+[[nodiscard]] NativeSearch SelectedNativeSearch();
 
 /// The (R, Z) mesh of an M3D-C1 file as an Omega_h triangle mesh, its PCMS
 /// geometry (CylindricalRZ) and the element frames.
@@ -63,6 +79,27 @@ public:
   /// The toroidal period of the file's mesh (m3dc1_mesh::period).
   [[nodiscard]] pcms::Real ToroidalPeriod() const noexcept { return period_; }
 
+  /// The elements as triangles: the corners of their frames, not merged.
+  [[nodiscard]] const Kokkos::View<const pcms::Simplex<2>*>& GetTriangles()
+    const noexcept
+  {
+    return triangles_;
+  }
+
+  /// The triangles binned on a uniform grid over their bounding box.
+  [[nodiscard]] const pcms::CandidateMap<2>& GetCandidateMap() const noexcept
+  {
+    return candidates_;
+  }
+
+  /// Distance from an element's edges within which a point is in it: the
+  /// Omega_h geometry's search tolerance, or the environment variable
+  /// FUSIONIO_NATIVE_SEARCH_TOLERANCE.
+  [[nodiscard]] pcms::Real SearchTolerance() const noexcept
+  {
+    return tolerance_;
+  }
+
 private:
   // declared in destruction order: the geometry refers to the mesh, and the
   // mesh to the library
@@ -71,6 +108,9 @@ private:
   std::shared_ptr<const pcms::Geometry> geometry_;
   Frames frames_;
   pcms::Real period_;
+  pcms::Real tolerance_;
+  Kokkos::View<const pcms::Simplex<2>*> triangles_;
+  pcms::CandidateMap<2> candidates_;
 };
 
 /// An M3D-C1 source whose functions are evaluated natively. GetGeometry()

@@ -49,6 +49,13 @@ if(FUSIONIO_TEST_SOURCES)
     target_link_libraries(fusionio_tests PRIVATE Omega_h::omega_h)
   endif()
   add_test(NAME fusionio_tests COMMAND fusionio_tests)
+  if(FUSIONIO_ENABLE_NATIVE AND FUSIONIO_TEST_DATA_DIR)
+    # the M3D-C1 tests again with the native binds on the Omega_h geometry
+    add_test(NAME fusionio_tests_omega_h_search
+             COMMAND fusionio_tests "Native M3D-C1*,M3D-C1*")
+    set_tests_properties(fusionio_tests_omega_h_search
+                         PROPERTIES ENVIRONMENT FUSIONIO_NATIVE_SEARCH=omega_h)
+  endif()
 endif()
 
 if(TARGET fio_trace AND FUSIONIO_TEST_DATA_DIR)

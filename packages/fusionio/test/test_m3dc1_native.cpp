@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <memory>
 #include <numbers>
 #include <optional>
@@ -559,5 +560,48 @@ TEST_CASE("M3D-C1 evaluators declare their bases")
                                   pcms::VarianceSignature{
                                     pcms::Variance::Covariant,
                                     pcms::Variance::Covariant}}));
+  }
+}
+
+TEST_CASE("Native M3D-C1 searches find the same elements")
+{
+  auto oracle =
+    fusionio::detail::OpenFusionIOSource(fusionio::Format::M3DC1, M3DC1File);
+  const auto points = InsideElements(*oracle->DomainMesh(), NumPoints, 777);
+  const fusionio::Options options{.timeslice = 1, .linear_scale = 100.};
+  const char* selected = std::getenv("FUSIONIO_NATIVE_SEARCH");
+  const std::optional<std::string> previous =
+    selected != nullptr ? std::optional<std::string>(selected) : std::nullopt;
+  // per search: psi, its gradient and B at the points
+  std::vector<std::array<Kokkos::View<Real**, pcms::HostMemorySpace>, 3>>
+    results;
+  for (const char* search : {"omega_h", "candidate_map"}) {
+    CAPTURE(search);
+    REQUIRE(setenv("FUSIONIO_NATIVE_SEARCH", search, 1) == 0);
+    REQUIRE((fusionio::detail::SelectedNativeSearch() ==
+             fusionio::detail::NativeSearch::OmegaH) ==
+            (std::string(search) == "omega_h"));
+    const auto native = fusionio::Open(fusionio::Format::M3DC1, M3DC1File,
+                                       fusionio::Evaluation::Native);
+    const auto psi = native->CreateFunction(Quantity::PoloidalFlux, options);
+    const auto b = native->CreateFunction(Quantity::MagneticField, options);
+    results.push_back({EvaluateAt(psi, points.rpz),
+                       EvaluateAt(psi, points.rpz, DifferentialOperator::Gradient),
+                       EvaluateAt(b, points.rpz)});
+  }
+  REQUIRE((previous ? setenv("FUSIONIO_NATIVE_SEARCH", previous->c_str(), 1)
+                    : unsetenv("FUSIONIO_NATIVE_SEARCH")) == 0);
+  // the points are inside their elements: the same element, the same values
+  for (size_t q = 0; q < 3; ++q) {
+    const auto& a = results[0][q];
+    const auto& c = results[1][q];
+    REQUIRE(a.extent(0) == c.extent(0));
+    REQUIRE(a.extent(1) == c.extent(1));
+    for (size_t i = 0; i < a.extent(0); ++i) {
+      for (size_t k = 0; k < a.extent(1); ++k) {
+        CAPTURE(q, i, k);
+        REQUIRE(a(i, k) == c(i, k));
+      }
+    }
   }
 }

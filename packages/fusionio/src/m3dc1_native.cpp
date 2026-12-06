@@ -7,12 +7,14 @@
 #include "pcms/utility/memory_spaces.hpp"
 #include <Omega_h_build.hpp>
 #include <algorithm>
+#include <cstdlib>
 #include <array>
 #include <cmath>
 #include <map>
 #include <numbers>
 #include <numeric>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <typeinfo>
 #include <utility>
@@ -262,16 +264,130 @@ Kokkos::View<bool*, DeviceMemorySpace> FoundMask(LO n, const Missing& missing)
   return found;
 }
 
-/// Points of M3DC1Geometry: the (R, Z) projection of the points bound on the
-/// native mesh's (R, Z) geometry, and each point's phi. The found points are
-/// the projection's.
+} // namespace
+
+/// Whether (x, z) is in triangle `t` or within `tolerance` of its edges.
+KOKKOS_INLINE_FUNCTION bool InTriangle(const Simplex<2>& t, Real x, Real z,
+                                       Real tolerance)
+{
+  const auto& v = t.vertices;
+  const Real twice_area = (v[1][0] - v[0][0]) * (v[2][1] - v[0][1]) -
+                          (v[1][1] - v[0][1]) * (v[2][0] - v[0][0]);
+  const Real orientation = twice_area < 0 ? -1. : 1.;
+  for (int k = 0; k < 3; ++k) {
+    const auto& a = v[k];
+    const auto& b = v[(k + 1) % 3];
+    const Real ex = b[0] - a[0];
+    const Real ez = b[1] - a[1];
+    // the distance of the point inside the edge, times the edge's length
+    const Real inside = orientation * (ex * (z - a[1]) - ez * (x - a[0]));
+    if (inside < -tolerance * Kokkos::sqrt(ex * ex + ez * ez)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// M3DC1Binding's CandidateMap search: per point of `rz`, the first (lowest)
+/// of its `candidates` whose triangle contains it within `tolerance`, or -1,
+/// in `elements`. With `warm`, a point whose element in `elements` (of the
+/// previous search) still contains it keeps it.
+void LocateInElementTriangles(Kokkos::View<const Real* [2]> rz,
+                       Kokkos::View<const Simplex<2>*> triangles,
+                       const CandidateMap<2>::Bins& candidates, Real tolerance,
+                       bool warm, Kokkos::View<LO*, DeviceMemorySpace> elements)
+{
+  const auto row_map = candidates.row_map;
+  const auto entries = candidates.entries;
+  const auto num_triangles = static_cast<LO>(triangles.extent(0));
+  ForEach(
+    "M3DC1Binding::LocateInElementTriangles", static_cast<LO>(rz.extent(0)),
+    KOKKOS_LAMBDA(const LO i) {
+      const Real x = rz(i, 0);
+      const Real z = rz(i, 1);
+      if (warm) {
+        const LO previous = elements(i);
+        if (previous >= 0 && previous < num_triangles &&
+            InTriangle(triangles(previous), x, z, tolerance)) {
+          return;
+        }
+      }
+      LO found = -1;
+      for (auto k = row_map(i); k < row_map(i + 1); ++k) {
+        const LO e = entries(k);
+        if (InTriangle(triangles(e), x, z, tolerance)) {
+          found = e;
+          break;
+        }
+      }
+      elements(i) = found;
+    });
+}
+
+/// The number of `elements` that are -1 (points not found).
+LO CountMissing(Kokkos::View<const LO*, DeviceMemorySpace> elements)
+{
+  LO missing = 0;
+  Kokkos::parallel_reduce(
+    "M3DC1Binding::CountMissing",
+    Kokkos::RangePolicy<DeviceMemorySpace::execution_space>(
+      0, static_cast<LO>(elements.extent(0))),
+    KOKKOS_LAMBDA(const LO i, LO& sum) { sum += elements(i) < 0 ? 1 : 0; },
+    missing);
+  return missing;
+}
+
+/// The found mask of points whose element is not -1.
+Kokkos::View<bool*, DeviceMemorySpace> FoundOf(
+  Kokkos::View<const LO*, DeviceMemorySpace> elements)
+{
+  const auto n = static_cast<LO>(elements.extent(0));
+  Kokkos::View<bool*, DeviceMemorySpace> found(
+    Kokkos::view_alloc(Kokkos::WithoutInitializing, "m3dc1_found"), n);
+  ForEach(
+    "M3DC1Binding::FoundOf", n,
+    KOKKOS_LAMBDA(const LO i) { found(i) = elements(i) >= 0; });
+  return found;
+}
+
+/// The element of each found point: `elements` (per point) at `found`.
+Kokkos::View<const LO*, DeviceMemorySpace> FoundElements(
+  Kokkos::View<const LO*, DeviceMemorySpace> found,
+  Kokkos::View<const LO*, DeviceMemorySpace> elements)
+{
+  const auto n = static_cast<LO>(found.extent(0));
+  Kokkos::View<LO*, DeviceMemorySpace> of_found(
+    Kokkos::view_alloc(Kokkos::WithoutInitializing, "m3dc1_found_elements"),
+    n);
+  ForEach(
+    "M3DC1Binding::FoundElements", n,
+    KOKKOS_LAMBDA(const LO k) { of_found(k) = elements(found(k)); });
+  return of_found;
+}
+
+NativeSearch SelectedNativeSearch()
+{
+  const char* search = std::getenv("FUSIONIO_NATIVE_SEARCH");
+  return search != nullptr && std::string(search) == "omega_h"
+           ? NativeSearch::OmegaH
+           : NativeSearch::CandidateMap;
+}
+
+namespace
+{
+
+/// Points of M3DC1Geometry: the (R, Z) projection of the points located in
+/// the native mesh's elements (SelectedNativeSearch() at the bind), and each
+/// point's phi. The found points are the projection's.
 class M3DC1Binding final : public BoundPoints
 {
 public:
   M3DC1Binding(std::shared_ptr<const Geometry> geometry,
                const BindRequest& request,
-               std::shared_ptr<const Geometry> plane)
-    : BoundPoints(std::move(geometry), request), plane_(std::move(plane))
+               std::shared_ptr<const M3DC1NativeMesh> mesh)
+    : BoundPoints(std::move(geometry), request),
+      mesh_(std::move(mesh)),
+      search_(SelectedNativeSearch())
   {
     Locate();
   }
@@ -279,10 +395,15 @@ public:
   /// The (R, Z) of every point.
   [[nodiscard]] Rank2View<const Real, DeviceMemorySpace> PlanePoints() const
   {
-    return plane_bound_->LocatedPoints().GetValues();
+    if (search_ == NativeSearch::OmegaH) {
+      return plane_bound_->LocatedPoints().GetValues();
+    }
+    // the default layouts of the device: Kokkos's of rz_, PCMS's of Rank2View
+    return Rank2View<const Real, DeviceMemorySpace>(
+      rz_.data(), static_cast<size_t>(NumPoints()), size_t{2});
   }
 
-  /// The element of each found point (omega_h::LocatedElements).
+  /// The element of each found point.
   [[nodiscard]] Kokkos::View<const LO*, DeviceMemorySpace> Elements()
     const noexcept
   {
@@ -301,27 +422,38 @@ protected:
 
   [[nodiscard]] bool UnsharedImpl() const noexcept override
   {
-    return rz_.use_count() <= 1 && phi_.use_count() <= 1 &&
-           plane_bound_.use_count() <= 1 && elements_.use_count() <= 1;
+    return rz_.use_count() <= 1 && plane_rz_.use_count() <= 1 &&
+           phi_.use_count() <= 1 && plane_bound_.use_count() <= 1 &&
+           elements_.use_count() <= 1 && point_elements_.use_count() <= 1;
   }
 
 private:
-  // Projects the points to (R, Z), binds (or rebinds) the projection and
-  // takes its found points.
+  // Projects the points to (R, Z), locates the projection and takes its
+  // found points.
   void Locate()
   {
     const LO n = NumPoints();
-    const auto points = LocatedPointValues();
-    ReserveRows(rz_, "m3dc1_rz", static_cast<size_t>(n), 2);
     ReserveRows(phi_, "m3dc1_phi", static_cast<size_t>(n));
+    if (search_ == NativeSearch::OmegaH) {
+      LocateOnOmegaH(n);
+    } else {
+      LocateInTriangles(n);
+    }
+  }
+
+  // binds (or rebinds) the projection on the Omega_h geometry
+  void LocateOnOmegaH(LO n)
+  {
+    const auto plane = mesh_->GetGeometry();
+    ReserveRows(plane_rz_, "m3dc1_rz", static_cast<size_t>(n), 2);
     const auto rz =
-      Kokkos::subview(rz_, Kokkos::make_pair(LO{0}, n), Kokkos::ALL);
-    ProjectToPlane(n, points, rz, phi_);
+      Kokkos::subview(plane_rz_, Kokkos::make_pair(LO{0}, n), Kokkos::ALL);
+    ProjectToPlane(n, LocatedPointValues(), rz, phi_);
     const CoordinateView<DeviceMemorySpace> projected(
-      plane_->GetCoordinateSystem(), MakeRank2View(rz));
+      plane->GetCoordinateSystem(), MakeRank2View(rz));
     plane_bound_ = plane_bound_ == nullptr
-                     ? plane_->Bind(projected, Policy())
-                     : plane_->Rebind(std::move(plane_bound_), projected);
+                     ? plane->Bind(projected, Policy())
+                     : plane->Rebind(std::move(plane_bound_), projected);
     elements_ = omega_h::LocatedElements(*plane_bound_);
     const auto missing = plane_bound_->MissingPoints();
     if (missing.extent(0) == 0) {
@@ -330,9 +462,38 @@ private:
     SetFound(FoundMask(n, missing));
   }
 
-  std::shared_ptr<const Geometry> plane_;
+  // tests the projection against the candidate triangles, starting from the
+  // previous elements when the number of points is unchanged
+  void LocateInTriangles(LO n)
+  {
+    const bool warm = rz_.extent(0) == static_cast<size_t>(n) &&
+                      point_elements_.extent(0) == static_cast<size_t>(n);
+    if (!warm) {
+      rz_ = Kokkos::View<Real* [2]>(
+        Kokkos::view_alloc(Kokkos::WithoutInitializing, "m3dc1_rz"), n);
+      point_elements_ = Kokkos::View<LO*, DeviceMemorySpace>(
+        Kokkos::view_alloc(Kokkos::WithoutInitializing, "m3dc1_elements"), n);
+    }
+    ProjectToPlane(n, LocatedPointValues(), rz_, phi_);
+    const auto candidates = mesh_->GetCandidateMap().GetCandidates(rz_);
+    LocateInElementTriangles(rz_, mesh_->GetTriangles(), candidates,
+                             mesh_->SearchTolerance(), warm, point_elements_);
+    if (CountMissing(point_elements_) == 0) {
+      elements_ = point_elements_;
+      return;
+    }
+    SetFound(FoundOf(point_elements_));
+    elements_ = FoundElements(FoundPoints(), point_elements_);
+  }
+
+  std::shared_ptr<const M3DC1NativeMesh> mesh_;
+  NativeSearch search_;
+  // OmegaH
   std::shared_ptr<const BoundPoints> plane_bound_;
-  Kokkos::View<Real**, DeviceMemorySpace> rz_;
+  Kokkos::View<Real**, DeviceMemorySpace> plane_rz_;
+  // CandidateMap
+  Kokkos::View<Real* [2]> rz_;
+  Kokkos::View<LO*, DeviceMemorySpace> point_elements_;
   Kokkos::View<Real*, DeviceMemorySpace> phi_;
   Kokkos::View<const LO*, DeviceMemorySpace> elements_;
 };
@@ -362,8 +523,7 @@ protected:
   [[nodiscard]] std::shared_ptr<BoundPoints> BindImpl(
     const BindRequest& request) const override
   {
-    return std::make_shared<M3DC1Binding>(shared_from_this(), request,
-                                          mesh_->GetGeometry());
+    return std::make_shared<M3DC1Binding>(shared_from_this(), request, mesh_);
   }
 
   // phi starts at 0, as Fusion-IO 1.x's [0, period)
@@ -571,11 +731,11 @@ bool SameElements(const m3dc1_mesh& a, const m3dc1_mesh& b)
 }
 
 /// The Omega_h mesh of an M3D-C1 mesh's elements, see M3DC1NativeMesh.
-std::unique_ptr<Omega_h::Mesh> BuildMesh(Omega_h::Library& library,
-                                         const m3dc1_mesh& m3dc1)
+/// The (R, Z) corners of each element, three per element: local (-b, 0),
+/// (a, 0), (0, c) through m3dc1_mesh::local_to_global.
+std::vector<std::array<Real, 2>> FrameCorners(const m3dc1_mesh& m3dc1)
 {
   const auto nelms = static_cast<size_t>(m3dc1.nelms);
-  // the corners of each element: local (-b, 0), (a, 0), (0, c)
   std::vector<std::array<Real, 2>> corners(3 * nelms);
   for (size_t e = 0; e < nelms; ++e) {
     const int i = static_cast<int>(e);
@@ -588,6 +748,58 @@ std::unique_ptr<Omega_h::Mesh> BuildMesh(Omega_h::Library& library,
                             &corners[3 * e + k][1]);
     }
   }
+  return corners;
+}
+
+/// The search tolerance of native binds, see M3DC1NativeMesh::SearchTolerance.
+Real NativeSearchTolerance()
+{
+  const char* tolerance = std::getenv("FUSIONIO_NATIVE_SEARCH_TOLERANCE");
+  return tolerance != nullptr ? std::stod(tolerance) : SearchOptions{}.tolerance;
+}
+
+/// The elements of an M3D-C1 mesh as triangles of their frames' corners, and
+/// those binned on a grid over their bounding box with as many divisions per
+/// axis as the Omega_h geometry's search.
+std::pair<Kokkos::View<const Simplex<2>*>, CandidateMap<2>> BinTriangles(
+  const m3dc1_mesh& m3dc1, Real tolerance)
+{
+  const auto corners = FrameCorners(m3dc1);
+  const auto nelms = static_cast<size_t>(m3dc1.nelms);
+  Kokkos::View<Simplex<2>*> triangles(
+    Kokkos::view_alloc(Kokkos::WithoutInitializing, "m3dc1_triangles"), nelms);
+  const auto host = Kokkos::create_mirror_view(triangles);
+  std::array<Real, 2> low = corners[0], high = corners[0];
+  for (size_t e = 0; e < nelms; ++e) {
+    for (int k = 0; k < 3; ++k) {
+      const auto& corner = corners[3 * e + static_cast<size_t>(k)];
+      for (int d = 0; d < 2; ++d) {
+        host(e).vertices[k][d] = corner[d];
+        low[d] = std::min(low[d], corner[d]);
+        high[d] = std::max(high[d], corner[d]);
+      }
+    }
+  }
+  Kokkos::deep_copy(triangles, host);
+  // pcms::detail::DivisionsPerAxisForMesh<2>
+  const auto divisions = std::max(
+    static_cast<LO>(std::ceil(std::sqrt(static_cast<double>(nelms)))), LO{10});
+  UniformGrid<2> grid;
+  for (int d = 0; d < 2; ++d) {
+    const Real pad = 1e-6 * (high[d] - low[d]) + tolerance;
+    grid.bot_left[d] = low[d] - pad;
+    grid.edge_length[d] = high[d] - low[d] + 2 * pad;
+    grid.divisions[d] = divisions;
+  }
+  Kokkos::View<const Simplex<2>*> shapes = triangles;
+  return {shapes, CreateCandidateMap(shapes, grid, tolerance)};
+}
+
+std::unique_ptr<Omega_h::Mesh> BuildMesh(Omega_h::Library& library,
+                                         const m3dc1_mesh& m3dc1)
+{
+  const auto nelms = static_cast<size_t>(m3dc1.nelms);
+  const auto corners = FrameCorners(m3dc1);
   // M3D-C1 files store the frames in single precision, so the corners elements
   // share agree to about 1e-7 of the domain only. 1.x takes corners within
   // 1e-4 of an element's a + b + c for the same (m3dc1_mesh::shared_nodes);
@@ -949,8 +1161,10 @@ M3DC1NativeMesh::M3DC1NativeMesh(const m3dc1_mesh& mesh)
       std::make_unique<Omega_h::Library>(nullptr, nullptr, MPI_COMM_SELF)),
     mesh_(BuildMesh(*library_, mesh)),
     geometry_(omega_h::CreateGeometry(*mesh_, csys::CreateCylindricalRZ())),
-    period_(mesh.period)
+    period_(mesh.period),
+    tolerance_(NativeSearchTolerance())
 {
+  std::tie(triangles_, candidates_) = BinTriangles(mesh, tolerance_);
   const auto n = static_cast<size_t>(mesh.nelms);
   Kokkos::View<Real**, Kokkos::LayoutRight, DeviceMemorySpace> frames(
     Kokkos::view_alloc(Kokkos::WithoutInitializing, "m3dc1_frames"), n,
