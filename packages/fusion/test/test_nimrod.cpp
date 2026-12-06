@@ -285,6 +285,10 @@ TEST_CASE("NIMROD sources are checked before opening")
   REQUIRE_THROWS_WITH(
     pcms::fusion::OpenNimrod(copy.DumpPath(), "b", copy.Dir() / "missing"),
     ContainsSubstring("cannot read"));
+  REQUIRE_THROWS_AS(pcms::fusion::OpenNimrod("missing.h5", "b", copy.Dir()),
+                    pcms::fusion::FileError);
+  REQUIRE_THROWS_AS(pcms::fusion::OpenNimrod(copy.DumpPath(), "be", copy.Dir()),
+                    pcms::fusion::InvalidOptionError);
 
   // A slab case.
   std::stringstream text;
@@ -342,5 +346,10 @@ TEST_CASE("pcms::fusion::OpenNimrod gives Fusion-IO's quantities")
     REQUIRE_THROWS_WITH(
       source->CreateFunction(pcms::fusion::Quantity::Viscosity),
       ContainsSubstring("do not provide"));
+    REQUIRE_THROWS_AS(source->CreateFunction(
+                        pcms::fusion::Quantity::MagneticField, {.phase = 1.}),
+                      pcms::fusion::InvalidOptionError);
+    REQUIRE_THROWS_AS(source->CreateFunction(pcms::fusion::Quantity::Viscosity),
+                      pcms::fusion::UnsupportedError);
   }
 }

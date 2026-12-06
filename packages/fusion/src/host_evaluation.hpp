@@ -4,6 +4,7 @@
 // Private: what the spaces of external host evaluators (Fusion-IO 1.x,
 // NIMROD's nimeval) and the native evaluator share.
 
+#include "pcms/fusion/fusion.hpp"
 #include "pcms/field/differential_operator.hpp"
 #include "pcms/field/field_data.hpp"
 #include "pcms/field/function_space.hpp"
@@ -66,7 +67,7 @@ inline const pcms::FieldData<pcms::Real>* RealFieldData(
   for (const auto& name : available) {
     list += (list.empty() ? "" : ", ") + name;
   }
-  throw pcms::pcms_error(
+  throw InvalidOptionError(
     std::string(source) + ": \"" + std::string(quantity) +
     "\" is not a quantity of this source; it has: " + list);
 }

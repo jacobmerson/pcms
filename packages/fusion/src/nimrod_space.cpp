@@ -77,7 +77,7 @@ int NimevalPart(Part part)
     case Part::Perturbed: return 0;
     case Part::Equilibrium: return 1;
   }
-  throw pcms_error("NimrodGeometry: unknown part");
+  throw InvalidOptionError("NimrodGeometry: unknown part");
 }
 
 // Whether a source is open: nimeval holds one dump per process.
@@ -414,14 +414,14 @@ NimrodSource::NimrodSource(const std::string& dump, const std::string& fields,
 {
   namespace fs = std::filesystem;
   if (fields.empty()) {
-    throw pcms_error("pcms::fusion::OpenNimrod: no field ids given");
+    throw InvalidOptionError("pcms::fusion::OpenNimrod: no field ids given");
   }
   const fs::path dir =
     case_dir.empty() ? fs::current_path() : fs::path(case_dir);
   std::ifstream input(dir / "nimrod.in");
   if (!input) {
-    throw pcms_error("pcms::fusion::OpenNimrod: cannot read " +
-                     (dir / "nimrod.in").string());
+    throw FileError("pcms::fusion::OpenNimrod: cannot read " +
+                    (dir / "nimrod.in").string());
   }
   std::stringstream buffer;
   buffer << input.rdbuf();
@@ -432,7 +432,7 @@ NimrodSource::NimrodSource(const std::string& dump, const std::string& fields,
   // Points are passed to NIMROD as (R, Z, phi), which only holds for
   // toroidal cases.
   if (NamelistValue(text, "geom") != "tor") {
-    throw pcms_error(
+    throw UnsupportedError(
       "pcms::fusion::OpenNimrod: only toroidal cases (geom='tor') are "
       "supported");
   }
@@ -458,7 +458,7 @@ NimrodSource::NimrodSource(const std::string& dump, const std::string& fields,
       }
     }
     if (!known) {
-      throw pcms_error(
+      throw InvalidOptionError(
         std::string("pcms::fusion::OpenNimrod: unsupported field id '") + id +
         "'; supported ids are bvjnptd");
     }
@@ -472,18 +472,18 @@ NimrodSource::NimrodSource(const std::string& dump, const std::string& fields,
   }
   const fs::path dump_path = fs::absolute(dump);
   if (!fs::is_regular_file(dump_path)) {
-    throw pcms_error("pcms::fusion::OpenNimrod: cannot find dump '" + dump +
-                     "'");
+    throw FileError("pcms::fusion::OpenNimrod: cannot find dump '" + dump +
+                    "'");
   }
   if (access(dir.c_str(), W_OK) != 0) {
-    throw pcms_error(
+    throw FileError(
       "pcms::fusion::OpenNimrod: NIMROD writes scratch files to the "
       "case directory, but " +
       dir.string() + " is not writable");
   }
 
   if (SourceOpen()) {
-    throw pcms_error(
+    throw UnsupportedError(
       "pcms::fusion::OpenNimrod: another NIMROD source is open; NIMROD "
       "can evaluate one dump per process");
   }
@@ -560,21 +560,21 @@ public:
     Quantity quantity, const Options& options) const override
   {
     if (options.timeslice || options.linear_scale || options.phase) {
-      throw pcms_error(
+      throw InvalidOptionError(
         "pcms::fusion: NIMROD sources support only the part option");
     }
     if (options.species && quantity != Quantity::Temperature) {
-      throw pcms_error(
+      throw InvalidOptionError(
         "pcms::fusion: NIMROD sources support the species option only "
         "for temperature");
     }
     const std::string name = NimrodName(quantity, options.species);
     const auto found = source_->Quantities().find(name);
     if (found == source_->Quantities().end()) {
-      throw pcms_error("pcms::fusion: this NIMROD source does not provide " +
-                       std::string(pcms::fusion::Name(quantity)) +
-                       " (NIMROD's \"" + name +
-                       "\"); open it with that field id");
+      throw InvalidOptionError(
+        "pcms::fusion: this NIMROD source does not provide " +
+        std::string(pcms::fusion::Name(quantity)) + " (NIMROD's \"" + name +
+        "\"); open it with that field id");
     }
     const auto [components, vector] = found->second;
     auto& space = spaces_[components];
@@ -614,8 +614,8 @@ private:
         return name;
       }
     }
-    throw pcms_error("pcms::fusion: NIMROD sources do not provide " +
-                     std::string(pcms::fusion::Name(quantity)));
+    throw UnsupportedError("pcms::fusion: NIMROD sources do not provide " +
+                           std::string(pcms::fusion::Name(quantity)));
   }
 
   std::shared_ptr<NimrodSource> source_;

@@ -56,7 +56,7 @@ const QuantityEntry& Entry(Quantity quantity)
     std::find_if(std::begin(Quantities), std::end(Quantities),
                  [quantity](const auto& e) { return e.quantity == quantity; });
   if (found == std::end(Quantities)) {
-    throw pcms::pcms_error("pcms::fusion: unknown quantity");
+    throw InvalidOptionError("pcms::fusion: unknown quantity");
   }
   return *found;
 }
@@ -72,14 +72,14 @@ pcms::Function<Real> CreateSum(Quantity quantity,
                                const std::vector<SumTerm>& terms)
 {
   if (terms.empty()) {
-    throw pcms::pcms_error("pcms::fusion::CreateSum: no terms");
+    throw InvalidOptionError("pcms::fusion::CreateSum: no terms");
   }
   for (const auto& term : terms) {
     if (term.source == nullptr) {
-      throw pcms::pcms_error("pcms::fusion::CreateSum: a term has no source");
+      throw InvalidOptionError("pcms::fusion::CreateSum: a term has no source");
     }
     if (term.source != terms.front().source) {
-      throw pcms::pcms_error(
+      throw InvalidOptionError(
         "pcms::fusion::CreateSum: sources on different spaces: transfer them "
         "onto a shared space first");
     }

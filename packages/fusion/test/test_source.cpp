@@ -329,3 +329,45 @@ TEST_CASE("pcms::fusion::CreateSum needs the terms of one source")
   REQUIRE_THROWS_WITH(pcms::fusion::CreateSum(Quantity::MagneticField, {}),
                       ContainsSubstring("no terms"));
 }
+
+namespace
+{
+
+// Requires `create` to throw an `Error`, which is also a pcms_error.
+template <typename Error, typename Create>
+void RequireThrowsCategory(const Create& create)
+{
+  REQUIRE_THROWS_AS(create(), Error);
+  REQUIRE_THROWS_AS(create(), pcms::pcms_error);
+}
+
+} // namespace
+
+TEST_CASE("pcms::fusion errors name their category")
+{
+  using pcms::fusion::Format;
+  const auto geqdsk = pcms::fusion::Open(Format::GEQDSK, GeqdskFile);
+  RequireThrowsCategory<pcms::fusion::InvalidOptionError>(
+    [&] { return geqdsk->CreateFunction(Quantity::Viscosity); });
+  RequireThrowsCategory<pcms::fusion::InvalidOptionError>(
+    [] { return pcms::fusion::CreateSum(Quantity::MagneticField, {}); });
+  RequireThrowsCategory<pcms::fusion::UnsupportedError>([] {
+    return pcms::fusion::Open(Format::GEQDSK, GeqdskFile,
+                              pcms::fusion::Evaluation::Native);
+  });
+  RequireThrowsCategory<pcms::fusion::FileError>(
+    [] { return pcms::fusion::Open(Format::GEQDSK, "missing"); });
+  for (const auto evaluation :
+       {pcms::fusion::Evaluation::FusionIO, pcms::fusion::Evaluation::Native}) {
+#ifndef PCMS_FUSION_ENABLE_NATIVE
+    if (evaluation == pcms::fusion::Evaluation::Native) {
+      continue;
+    }
+#endif
+    const auto m3dc1 = pcms::fusion::Open(Format::M3DC1, M3DC1File, evaluation);
+    // the file has time slices 0 and 1
+    RequireThrowsCategory<pcms::fusion::MissingDataError>([&] {
+      return m3dc1->CreateFunction(Quantity::MagneticField, {.timeslice = 7});
+    });
+  }
+}

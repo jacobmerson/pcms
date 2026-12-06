@@ -64,7 +64,7 @@ int FusionIOPart(Part part)
     case Part::Perturbed: return FIO_PERTURBED_ONLY;
     case Part::Equilibrium: return FIO_EQUILIBRIUM_ONLY;
   }
-  throw pcms_error("pcms::fusion: unknown part");
+  throw InvalidOptionError("pcms::fusion: unknown part");
 }
 
 int FusionIOSpecies(Species species)
@@ -73,7 +73,7 @@ int FusionIOSpecies(Species species)
     case Species::MainIon: return FIO_MAIN_ION;
     case Species::Electron: return FIO_ELECTRON;
   }
-  throw pcms_error("pcms::fusion: unknown species");
+  throw InvalidOptionError("pcms::fusion: unknown species");
 }
 
 series_type FusionIOSeries(Series series)
@@ -84,7 +84,7 @@ series_type FusionIOSeries(Series series)
     case Series::MagneticAxisR: return FIO_MAGAXIS_R;
     case Series::MagneticAxisZ: return FIO_MAGAXIS_Z;
   }
-  throw pcms_error("pcms::fusion: unknown series");
+  throw InvalidOptionError("pcms::fusion: unknown series");
 }
 
 const QuantityEntry& EntryOf(Quantity quantity)
@@ -94,7 +94,7 @@ const QuantityEntry& EntryOf(Quantity quantity)
       return entry;
     }
   }
-  throw pcms_error("pcms::fusion: unknown quantity");
+  throw InvalidOptionError("pcms::fusion: unknown quantity");
 }
 
 // A field of a source read with its options, and its weight in a sum.
@@ -341,7 +341,7 @@ FusionIOSource::FusionIOSource(Format format, FusionIOSourcePtr source)
   int geometry = -1;
   if (source_->get_int_parameter(FIO_GEOMETRY, &geometry) != FIO_SUCCESS ||
       geometry != FIO_CYLINDRICAL) {
-    throw pcms_error(
+    throw UnsupportedError(
       "pcms::fusion::Open: only sources with cylindrical geometry are "
       "supported");
   }
@@ -378,9 +378,16 @@ FusionIOFieldPtr FusionIOSource::GetField(Quantity quantity,
     source_->get_field(FieldTypeOf(quantity), &field, &options);
   FusionIOFieldPtr owned(field);
   if (status != FIO_SUCCESS) {
-    throw pcms_error("pcms::fusion: could not read \"" +
-                     std::string(Name(quantity)) + "\" (Fusion-IO error " +
-                     std::to_string(status) + ")");
+    const std::string message =
+      "pcms::fusion: could not read \"" + std::string(Name(quantity)) +
+      "\" (Fusion-IO error " + std::to_string(status) + ")";
+    if (status == FIO_UNSUPPORTED) {
+      throw UnsupportedError(message);
+    }
+    if (status == FIO_FILE_ERROR) {
+      throw FileError(message);
+    }
+    throw MissingDataError(message);
   }
   return owned;
 }
@@ -460,8 +467,8 @@ std::shared_ptr<FusionIOSource> OpenFusionIOSource(Format format,
   const int status = fio_open_source(&opened, type, filename.c_str());
   // On failure fio_open_source has already deleted the source.
   if (status != FIO_SUCCESS) {
-    throw pcms_error("pcms::fusion::Open: could not open '" + filename +
-                     "' (Fusion-IO error " + std::to_string(status) + ")");
+    throw FileError("pcms::fusion::Open: could not open '" + filename +
+                    "' (Fusion-IO error " + std::to_string(status) + ")");
   }
   return std::make_shared<FusionIOSource>(format, FusionIOSourcePtr(opened));
 }
@@ -591,7 +598,7 @@ public:
     std::vector<Real> times(num_timeslices);
     for (int i = 0; i < num_timeslices; ++i) {
       if (source.get_slice_time(i, &times[i]) != FIO_SUCCESS) {
-        throw pcms_error(
+        throw MissingDataError(
           "pcms::fusion: could not read the time of time slice " +
           std::to_string(i));
       }
@@ -711,7 +718,7 @@ Function<Real> CreateSourceSum(Quantity quantity,
     return *std::move(sum);
   }
 #endif
-  throw pcms_error(
+  throw UnsupportedError(
     "pcms::fusion::CreateSum: the source does not sum quantities");
 }
 
@@ -733,7 +740,7 @@ std::shared_ptr<Source> Open(Format format, const std::string& path,
     return wrapped;
   }
   if (format != Format::M3DC1) {
-    throw pcms::pcms_error(
+    throw UnsupportedError(
       "pcms::fusion::Open: only M3D-C1 sources are evaluated natively");
   }
   return detail::CreateM3DC1NativeSource(std::move(source), std::move(wrapped),
@@ -742,7 +749,7 @@ std::shared_ptr<Source> Open(Format format, const std::string& path,
   if (!evaluation) {
     return wrapped;
   }
-  throw pcms::pcms_error(
+  throw UnsupportedError(
     "pcms::fusion::Open: Fusion-IO was built without native "
     "evaluation (PCMS_FUSION_ENABLE_NATIVE)");
 #endif

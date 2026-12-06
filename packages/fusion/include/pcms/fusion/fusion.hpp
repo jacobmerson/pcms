@@ -17,6 +17,7 @@
 #include <pcms/field/field_metadata.hpp>
 #include <pcms/field/value_view.hpp>
 #include <pcms/geometry/geometry.hpp>
+#include <pcms/utility/assert.hpp>
 #include <array>
 #include <memory>
 #include <optional>
@@ -28,6 +29,31 @@ namespace pcms::fusion
 {
 
 using Real = pcms::Real;
+
+/// The source cannot do what was asked (e.g. a quantity this backend cannot
+/// evaluate).
+struct UnsupportedError : pcms_error
+{
+  using pcms_error::pcms_error;
+};
+
+/// An option or argument the source does not accept.
+struct InvalidOptionError : pcms_error
+{
+  using pcms_error::pcms_error;
+};
+
+/// The file lacks data the field needs.
+struct MissingDataError : pcms_error
+{
+  using pcms_error::pcms_error;
+};
+
+/// A file could not be opened or read.
+struct FileError : pcms_error
+{
+  using pcms_error::pcms_error;
+};
 
 /// A point (R, phi, Z).
 using Point = std::array<Real, 3>;

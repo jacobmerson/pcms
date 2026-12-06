@@ -238,8 +238,9 @@ NativeField SumFields(const std::vector<ScaledField>& terms)
       continue;
     }
     if (real.extent(0) != 0 && f.kphi != sum.kphi) {
-      throw pcms_error("pcms::fusion::CreateSum: native sums of fields of "
-                       "different toroidal modes are not supported");
+      throw UnsupportedError(
+        "pcms::fusion::CreateSum: native sums of fields of "
+        "different toroidal modes are not supported");
     }
     sum.kphi = f.kphi;
     const Real c = term.scale * std::cos(f.kphi * term.phase);
@@ -1003,7 +1004,7 @@ public:
     : id_(H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT))
   {
     if (id_ < 0) {
-      throw pcms_error("pcms::fusion: could not open " + path);
+      throw FileError("pcms::fusion: could not open " + path);
     }
   }
   StoredFile(const StoredFile&) = delete;
@@ -1036,8 +1037,9 @@ public:
     : source_(std::move(source)), wrapped_(std::move(wrapped))
   {
     if (!EvaluatesNatively(*source_)) {
-      throw pcms_error("pcms::fusion: native evaluation needs an M3D-C1 source "
-                       "with a 2D mesh");
+      throw UnsupportedError(
+        "pcms::fusion: native evaluation needs an M3D-C1 source "
+        "with a 2D mesh");
     }
     m3dc1_ = &dynamic_cast<m3dc1_source&>(source_->Get());
     const m3dc1_mesh* mesh = source_->DomainMesh();
@@ -1134,6 +1136,11 @@ private:
       if (source_->Provides(quantity) && !Defined(quantity)) {
         throw NotNative(quantity);
       }
+      if (quantity == Quantity::VectorPotential && m3dc1_->ifprime != 0) {
+        throw MissingDataError(
+          "pcms::fusion: the native vector potential needs the stored field "
+          "f, and this file stores fp (ifprime)");
+      }
       std::vector<std::string> available;
       for (const auto& info : quantities_) {
         available.emplace_back(Name(info.quantity));
@@ -1194,11 +1201,12 @@ private:
                             std::move(q), QuantityBasis(quantity, nullptr)));
   }
 
-  static pcms_error NotNative(Quantity quantity)
+  static UnsupportedError NotNative(Quantity quantity)
   {
-    return pcms_error("pcms::fusion: \"" + std::string(Name(quantity)) +
-                      "\" is not evaluated natively; open the source with "
-                      "Evaluation::FusionIO to evaluate it with Fusion-IO 1.x");
+    return UnsupportedError(
+      "pcms::fusion: \"" + std::string(Name(quantity)) +
+      "\" is not evaluated natively; open the source with "
+      "Evaluation::FusionIO to evaluate it with Fusion-IO 1.x");
   }
 
   // The species of `quantity` to define it with: none, or each species.
@@ -1263,8 +1271,9 @@ private:
   {
     const m3dc1_source& s = *m3dc1_;
     if (NeedsSpecies(quantity) && !species) {
-      throw pcms_error("pcms::fusion: \"" + std::string(Name(quantity)) +
-                       "\" needs the species option");
+      throw InvalidOptionError("pcms::fusion: \"" +
+                               std::string(Name(quantity)) +
+                               "\" needs the species option");
     }
     const bool electron = species == Species::Electron;
     const auto scalar = [](std::string name, Real factor) {
@@ -1369,8 +1378,8 @@ private:
     const int timeslice = options.timeslice.value_or(0);
     Real time = 0.;
     if (s.get_slice_time(timeslice, &time) != FIO_SUCCESS) {
-      throw pcms_error("pcms::fusion: no time slice " +
-                       std::to_string(timeslice));
+      throw MissingDataError("pcms::fusion: no time slice " +
+                             std::to_string(timeslice));
     }
     const auto series = [&](series_type type) {
       fio_series* opened = nullptr;
@@ -1378,8 +1387,9 @@ private:
       const std::unique_ptr<fio_series> owned(opened);
       Real value = 0.;
       if (status != FIO_SUCCESS || owned->eval(time, &value) != FIO_SUCCESS) {
-        throw pcms_error("pcms::fusion: could not evaluate the flux series of "
-                         "the normalized flux");
+        throw MissingDataError(
+          "pcms::fusion: could not evaluate the flux series of "
+          "the normalized flux");
       }
       return value;
     };
@@ -1395,7 +1405,7 @@ private:
   {
     const m3dc1_source& s = *m3dc1_;
     if (s.extsubtract == 1 && s.version < 8) {
-      throw pcms_error(
+      throw UnsupportedError(
         "pcms::fusion: native evaluation of files with subtracted "
         "external fields is not supported; open the source with "
         "Evaluation::FusionIO");
@@ -1442,25 +1452,26 @@ private:
     }
     m3dc1_field* field = m3dc1_->file.load_field(name.c_str(), time);
     if (field == nullptr) {
-      throw pcms_error("pcms::fusion: could not read the M3D-C1 field \"" +
-                       name + "\" of time slice " + std::to_string(time));
+      throw MissingDataError(
+        "pcms::fusion: could not read the M3D-C1 field \"" + name +
+        "\" of time slice " + std::to_string(time));
     }
     // 2D fields: real ones and complex ones (a toroidal mode); not 3D,
     // stellarator or compound fields
     const auto* complex = dynamic_cast<const m3dc1_complex_field*>(field);
     if (typeid(*field) != typeid(m3dc1_field) &&
         typeid(*field) != typeid(m3dc1_complex_field)) {
-      throw pcms_error("pcms::fusion: the M3D-C1 field \"" + name +
-                       "\" of time slice " + std::to_string(time) +
-                       " is not a 2D field; only those are evaluated "
-                       "natively (open the source with "
-                       "Evaluation::FusionIO)");
+      throw UnsupportedError("pcms::fusion: the M3D-C1 field \"" + name +
+                             "\" of time slice " + std::to_string(time) +
+                             " is not a 2D field; only those are evaluated "
+                             "natively (open the source with "
+                             "Evaluation::FusionIO)");
     }
     if (field->mesh != domain_mesh_ &&
         !SameElements(*field->mesh, *domain_mesh_)) {
-      throw pcms_error("pcms::fusion: the M3D-C1 field \"" + name +
-                       "\" of time slice " + std::to_string(time) +
-                       " is on another mesh");
+      throw UnsupportedError("pcms::fusion: the M3D-C1 field \"" + name +
+                             "\" of time slice " + std::to_string(time) +
+                             " is on another mesh");
     }
     loaded.real = Upload(field->data, name);
     // A complex field of toroidal mode 0 evaluates to its real part
