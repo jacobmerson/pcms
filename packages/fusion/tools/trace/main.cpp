@@ -84,6 +84,35 @@ constexpr bool IsSmallHostBatch(size_t n) noexcept
          n <= 256;
 }
 
+/// Seconds spent in the phases of the field evaluations: copying the points
+/// to the device, locating them, evaluating the field and copying the values
+/// back. With `fence`, each phase waits for its device work, so that it is
+/// not counted in the next one.
+struct PhaseTimes
+{
+  bool fence = false;
+  double upload = 0, locate = 0, evaluate = 0, download = 0;
+
+  /// Runs `work`, adding its time to `phase`.
+  template <typename Work>
+  void Time(double& phase, const Work& work)
+  {
+    const auto start = std::chrono::steady_clock::now();
+    work();
+    if (fence) {
+      Kokkos::fence("fio_trace::PhaseTimes");
+    }
+    phase +=
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
+        .count();
+  }
+
+  [[nodiscard]] double Total() const noexcept
+  {
+    return upload + locate + evaluate + download;
+  }
+};
+
 /// Batches of (R, phi, Z) points located on one geometry (a pcms::QueryPoints,
 /// which rebinds in place), and the values of the geometry's functions there.
 /// The point and value views are kept for the next batch of the same size, so
@@ -102,33 +131,37 @@ public:
   }
 
   /// Locates the points in `xyz` (row-major).
-  void Locate(const std::vector<Real>& xyz)
+  void Locate(const std::vector<Real>& xyz, PhaseTimes& times)
   {
     const size_t n = xyz.size() / 3;
-    if (points_.extent(0) != n) {
-      points_ = Kokkos::View<Real**, pcms::DeviceMemorySpace>(
-        Kokkos::view_alloc(Kokkos::WithoutInitializing, "points"), n, 3);
-    }
-    if (IsSmallHostBatch(n)) {
-      // a plain copy: deep_copy fences, and may run a parallel region
-      for (size_t i = 0; i < n; ++i) {
-        for (size_t c = 0; c < 3; ++c) {
-          points_(i, c) = xyz[3 * i + c];
-        }
+    times.Time(times.upload, [&]() {
+      if (points_.extent(0) != n) {
+        points_ = Kokkos::View<Real**, pcms::DeviceMemorySpace>(
+          Kokkos::view_alloc(Kokkos::WithoutInitializing, "points"), n, 3);
       }
-    } else {
-      Kokkos::View<const Real**, Kokkos::LayoutRight, pcms::HostMemorySpace,
-                   Kokkos::MemoryTraits<Kokkos::Unmanaged>>
-        host_points(xyz.data(), n, 3);
-      pcms::DeepCopyMismatchLayouts(points_, host_points);
-    }
-    query_.Locate(pcms::CoordinateView<pcms::DeviceMemorySpace>(
-      system_, pcms::MakeRank2View(points_)));
+      if (IsSmallHostBatch(n)) {
+        // a plain copy: deep_copy fences, and may run a parallel region
+        for (size_t i = 0; i < n; ++i) {
+          for (size_t c = 0; c < 3; ++c) {
+            points_(i, c) = xyz[3 * i + c];
+          }
+        }
+      } else {
+        Kokkos::View<const Real**, Kokkos::LayoutRight, pcms::HostMemorySpace,
+                     Kokkos::MemoryTraits<Kokkos::Unmanaged>>
+          host_points(xyz.data(), n, 3);
+        pcms::DeepCopyMismatchLayouts(points_, host_points);
+      }
+    });
+    times.Time(times.locate, [&]() {
+      query_.Locate(pcms::CoordinateView<pcms::DeviceMemorySpace>(
+        system_, pcms::MakeRank2View(points_)));
+    });
   }
 
   /// Values of `function` at the located points, one row per point; rows of
   /// points outside the domain are NaN. Valid until the next call.
-  Values Evaluate(const pcms::Function<Real>& function)
+  Values Evaluate(const pcms::Function<Real>& function, PhaseTimes& times)
   {
     const size_t n = points_.extent(0);
     const auto num_components =
@@ -140,18 +173,22 @@ public:
       // the values themselves where device memory is host memory
       result_ = Kokkos::create_mirror_view(values_);
     }
-    query_.Evaluate(function, pcms::ValueView<Real, pcms::DeviceMemorySpace>(
-                                function.GetData().GetValueBasis(),
-                                pcms::MakeRank2View(values_)));
-    if (!IsSmallHostBatch(n)) {
-      Kokkos::deep_copy(result_, values_);
-    } else if (result_.data() != values_.data()) {
-      for (size_t i = 0; i < n; ++i) {
-        for (size_t c = 0; c < num_components; ++c) {
-          result_(i, c) = values_(i, c);
+    times.Time(times.evaluate, [&]() {
+      query_.Evaluate(function, pcms::ValueView<Real, pcms::DeviceMemorySpace>(
+                                  function.GetData().GetValueBasis(),
+                                  pcms::MakeRank2View(values_)));
+    });
+    times.Time(times.download, [&]() {
+      if (!IsSmallHostBatch(n)) {
+        Kokkos::deep_copy(result_, values_);
+      } else if (result_.data() != values_.data()) {
+        for (size_t i = 0; i < n; ++i) {
+          for (size_t c = 0; c < num_components; ++c) {
+            result_(i, c) = values_(i, c);
+          }
         }
       }
-    }
+    });
     return result_;
   }
 
@@ -295,7 +332,8 @@ public:
     }
   }
 
-  double eval_seconds = 0;
+  /// the field evaluations' phases, and the number of points evaluated
+  PhaseTimes field_times;
   long evaluations = 0;
 
 private:
@@ -317,22 +355,18 @@ private:
     if (index.empty()) {
       return b;
     }
-    const auto start = std::chrono::steady_clock::now();
     for (auto& points : field_points_) {
-      points.Locate(xyz);
+      points.Locate(xyz, field_times);
     }
     for (size_t s = 0; s < sources_.size(); ++s) {
       const auto values =
-        field_points_[points_of_[s]].Evaluate(sources_[s].field);
+        field_points_[points_of_[s]].Evaluate(sources_[s].field, field_times);
       for (size_t i = 0; i < index.size(); ++i) {
         for (int c = 0; c < 3; ++c) {
           b[index[i]][c] += values(i, c);
         }
       }
     }
-    eval_seconds +=
-      std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
-        .count();
     evaluations += static_cast<long>(index.size());
     for (size_t i : index) {
       if (std::isnan(b[i][0]) || std::isnan(b[i][1]) || std::isnan(b[i][2])) {
@@ -420,8 +454,10 @@ private:
     }
     std::vector<Real> psi(index.size(), 0);
     if (psi_norm_points_) {
-      psi_norm_points_->Locate(xyz);
-      const auto values = psi_norm_points_->Evaluate(*sources_[0].psi_norm);
+      PhaseTimes times;
+      psi_norm_points_->Locate(xyz, times);
+      const auto values =
+        psi_norm_points_->Evaluate(*sources_[0].psi_norm, times);
       for (size_t i = 0; i < index.size(); ++i) {
         psi[i] = std::isnan(values(i, 0)) ? 0 : values(i, 0);
       }
@@ -519,7 +555,8 @@ void PrintHelp()
     << "\t   -p <pts> -t <trans> -s <steps> -a <angle> -phi0 <phi0> \n"
     << "\t   -pout <pplot> -qout <qplot> -n <nplanes> -timing -native\n\n"
     << " As Fusion-IO 1.x's trace (see trace -h), with -timing to print the\n"
-    << " time spent evaluating the field, and -native to evaluate M3D-C1\n"
+    << " time spent evaluating the field (point upload, locate, evaluate and\n"
+    << " value download, each fenced), and -native to evaluate M3D-C1\n"
     << " sources natively. Sources: -m3dc1 <c1_file> <ts>\n"
     << " <factor> <shift>, -geqdsk <gfile>, -gpec <dir>.\n"
     << std::endl;
@@ -685,6 +722,7 @@ int Run(int argc, char* argv[], int rank, int size)
     lines.push_back({p.R0 + p.dR0 + p.dR * s, p.Z0 + p.dZ0 + p.dZ * s});
   }
   FieldLines tracer(sources, p, period);
+  tracer.field_times.fence = p.timing;
   const auto start = std::chrono::steady_clock::now();
   tracer.Integrate(lines, p.phi0);
   const double seconds =
@@ -692,11 +730,15 @@ int Run(int argc, char* argv[], int rank, int size)
       .count();
   std::cerr << "Computation completed in " << seconds << " s." << std::endl;
   if (p.timing) {
+    const auto& t = tracer.field_times;
     std::cerr << "rank " << rank << ": " << lines.size() << " field lines, "
-              << tracer.evaluations << " point evaluations, "
-              << tracer.eval_seconds << " s evaluating the field ("
-              << 1e9 * tracer.eval_seconds / std::max(1L, tracer.evaluations)
-              << " ns per point), " << seconds << " s integrating" << std::endl;
+              << tracer.evaluations << " point evaluations, " << t.Total()
+              << " s evaluating the field ("
+              << 1e9 * t.Total() / std::max(1L, tracer.evaluations)
+              << " ns per point), " << seconds << " s integrating\n"
+              << "rank " << rank << ": evaluating the field: " << t.upload
+              << " s upload, " << t.locate << " s locate, " << t.evaluate
+              << " s evaluate, " << t.download << " s download" << std::endl;
   }
 
   for (size_t j = 0; j < lines.size(); ++j) {
