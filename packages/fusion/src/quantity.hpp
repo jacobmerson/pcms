@@ -5,6 +5,7 @@
 #include "pcms/field/field_metadata.hpp"
 #include "pcms/field/value_view.hpp"
 #include <memory>
+#include <vector>
 
 namespace pcms::fusion::detail
 {
@@ -19,6 +20,11 @@ namespace pcms::fusion::detail
 ///        geometry's, with its toroidal period
 [[nodiscard]] pcms::ValueBasis QuantityBasis(
   Quantity quantity, std::shared_ptr<const pcms::CoordinateSystem> system);
+
+/// @brief CreateSum of the terms of one source by the source's backend.
+/// @throws if the source's backend does not sum quantities
+[[nodiscard]] pcms::Function<Real> CreateSourceSum(
+  Quantity quantity, const std::vector<SumTerm>& terms);
 
 } // namespace pcms::fusion::detail
 

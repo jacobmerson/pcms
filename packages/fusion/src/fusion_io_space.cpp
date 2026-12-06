@@ -1,15 +1,16 @@
 #include "fusion_io_space.hpp"
 #include "fusion_io_source.hpp"
 #include "host_evaluation.hpp"
+#include "quantity.hpp"
 #ifdef PCMS_FUSION_ENABLE_NATIVE
 #include "m3dc1_native.hpp"
-#include "quantity.hpp"
 #endif
 #include <algorithm>
 #include <map>
 #include <numbers>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace pcms::fusion::detail
 {
@@ -96,11 +97,18 @@ const QuantityEntry& EntryOf(Quantity quantity)
   throw pcms_error("pcms::fusion: unknown quantity");
 }
 
-// A quantity of a source, read with its options.
+// A field of a source read with its options, and its weight in a sum.
+struct FusionIOTerm
+{
+  FusionIOFieldPtr field;
+  Real weight = 1;
+};
+
+// A quantity of a source: the weighted sum of its terms' fields.
 struct FusionIOQuantity
 {
   std::shared_ptr<FusionIOSource> source;
-  FusionIOFieldPtr field;
+  std::vector<FusionIOTerm> terms;
 };
 
 // A quantity of a Fusion-IO source as field data; PCMS holds no values.
@@ -248,32 +256,52 @@ protected:
     const auto out = values.GetValues();
     const auto& points = bound_->points;
     const auto host_out = HostRowsLike(out);
-    fio_field& quantity = *data->quantity.field;
+    const auto& terms = data->quantity.terms;
     const bool gradient = Operator() == DifferentialOperator::Gradient;
+    const size_t columns = host_out.extent(1);
+    std::vector<Real> term_values(columns);
     for (size_t k = 0; k < bound_->found.extent(0); ++k) {
       const auto i = static_cast<size_t>(bound_->found(k));
       Real* row = &host_out(i, 0);
-      const int status =
-        gradient ? quantity.eval_deriv(&points(i, 0), row, bound_->Hint(i))
-                 : quantity.eval(&points(i, 0), row, bound_->Hint(i));
-      if (status == FIO_OUT_OF_BOUNDS) {
-        throw pcms_error(
-          "FusionIOGeometry: query point " + std::to_string(i) +
-          (bound_->Policy().mode == OutOfBoundsMode::FILL
-             ? " is outside this quantity's domain but inside the source's"
-             : " is outside the source's domain"));
-      }
-      if (status != FIO_SUCCESS) {
-        throw pcms_error("FusionIOGeometry: evaluation failed at query "
-                         "point " +
-                         std::to_string(i) + " (Fusion-IO error " +
-                         std::to_string(status) + ")");
+      for (size_t t = 0; t < terms.size(); ++t) {
+        fio_field& field = *terms[t].field;
+        Real* values = t == 0 ? row : term_values.data();
+        const int status =
+          gradient ? field.eval_deriv(&points(i, 0), values, bound_->Hint(i))
+                   : field.eval(&points(i, 0), values, bound_->Hint(i));
+        Check(status, i);
+        const Real weight = terms[t].weight;
+        for (size_t c = 0; c < columns; ++c) {
+          if (t > 0) {
+            row[c] += weight * values[c];
+          } else if (weight != 1) {
+            row[c] *= weight;
+          }
+        }
       }
     }
     CopyToOutput(host_out, out);
   }
 
 private:
+  // Throws for a Fusion-IO status other than FIO_SUCCESS at query point i.
+  void Check(int status, size_t i) const
+  {
+    if (status == FIO_OUT_OF_BOUNDS) {
+      throw pcms_error(
+        "FusionIOGeometry: query point " + std::to_string(i) +
+        (bound_->Policy().mode == OutOfBoundsMode::FILL
+           ? " is outside this quantity's domain but inside the source's"
+           : " is outside the source's domain"));
+    }
+    if (status != FIO_SUCCESS) {
+      throw pcms_error("FusionIOGeometry: evaluation failed at query "
+                       "point " +
+                       std::to_string(i) + " (Fusion-IO error " +
+                       std::to_string(status) + ")");
+    }
+  }
+
   std::shared_ptr<const FusionIOBinding> bound_;
 };
 
@@ -594,6 +622,31 @@ public:
   [[nodiscard]] Function<Real> CreateFunction(
     Quantity quantity, const Options& options) const override
   {
+    return CreateSum(quantity, {SumTerm{nullptr, options}});
+  }
+
+  /// The weighted sum of the terms' fields; their sources are ignored.
+  [[nodiscard]] Function<Real> CreateSum(
+    Quantity quantity, const std::vector<SumTerm>& terms) const
+  {
+    std::vector<FusionIOTerm> fields;
+    for (const auto& term : terms) {
+      fields.push_back({Field(quantity, term.options), term.weight});
+    }
+    const int num_components = NumComponents(quantity);
+    return Space(num_components,
+                 ProvidesDerivatives(source_->GetFormat(), quantity))
+      ->CreateFunction<Real>(
+        Metadata(quantity),
+        std::make_unique<FusionIOQuantityData>(
+          FusionIOQuantity{source_, std::move(fields)},
+          QuantityBasis(quantity, geometry_->GetCoordinateSystem())));
+  }
+
+private:
+  // The source's field of a quantity with `options`.
+  FusionIOFieldPtr Field(Quantity quantity, const Options& options) const
+  {
     if (!source_->Provides(quantity)) {
       std::vector<std::string> available;
       for (const Quantity known : source_->Quantities()) {
@@ -618,17 +671,9 @@ public:
     if (options.phase) {
       fio_options.set_option(FIO_PHASE, *options.phase);
     }
-    const int num_components = NumComponents(quantity);
-    return Space(num_components,
-                 ProvidesDerivatives(source_->GetFormat(), quantity))
-      ->CreateFunction<Real>(
-        Metadata(quantity),
-        std::make_unique<FusionIOQuantityData>(
-          FusionIOQuantity{source_, source_->GetField(quantity, fio_options)},
-          QuantityBasis(quantity, geometry_->GetCoordinateSystem())));
+    return source_->GetField(quantity, fio_options);
   }
 
-private:
   // The space of a representation: component count and whether Fusion-IO
   // provides the derivatives.
   const std::shared_ptr<const FunctionSpace>& Space(int num_components,
@@ -648,6 +693,17 @@ private:
 };
 
 } // namespace
+
+Function<Real> CreateSourceSum(Quantity quantity,
+                               const std::vector<SumTerm>& terms)
+{
+  const Source& source = *terms.front().source;
+  if (const auto* wrapped = dynamic_cast<const FusionIOFileSource*>(&source)) {
+    return wrapped->CreateSum(quantity, terms);
+  }
+  throw pcms_error(
+    "pcms::fusion::CreateSum: the source does not sum quantities");
+}
 
 } // namespace pcms::fusion::detail
 

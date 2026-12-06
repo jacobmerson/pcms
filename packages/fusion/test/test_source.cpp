@@ -229,3 +229,101 @@ TEST_CASE("pcms::fusion functions fill points outside the domain on request")
       ContainsSubstring("NEAREST_BOUNDARY"));
   }
 }
+
+namespace
+{
+
+// A grid of (R, phi, Z) points inside the example M3D-C1 domain.
+std::vector<Real> M3DC1Grid()
+{
+  std::vector<Real> points;
+  for (int i = 0; i < 5; ++i) {
+    for (int k = 0; k < 5; ++k) {
+      points.insert(points.end(),
+                    {1.3 + 0.2 * i, 0.4 * (i + 5 * k), -0.6 + 0.3 * k});
+    }
+  }
+  return points;
+}
+
+} // namespace
+
+TEST_CASE("pcms::fusion::CreateSum sums the weighted terms of a source")
+{
+  using pcms::fusion::Part;
+  using pcms::fusion::test::EvaluateTermsAt;
+  using pcms::fusion::test::MaxColumnRelativeDifference;
+  const std::shared_ptr<const pcms::fusion::Source> source =
+    pcms::fusion::Open(pcms::fusion::Format::M3DC1, M3DC1File);
+  const auto points = M3DC1Grid();
+  // fio_trace's -m3dc1 C1.h5 -m3dc1 C1.h5 1 1e4 30 and a weighted total
+  const std::vector<pcms::fusion::SumTerm> terms = {
+    {source, {.timeslice = -1, .part = Part::Perturbed}},
+    {source,
+     {.timeslice = 1,
+      .part = Part::Perturbed,
+      .linear_scale = 1e4,
+      .phase = 0.5},
+     0.5},
+    {source, {.timeslice = 1, .linear_scale = 100.}, -2.}};
+  SECTION("magnetic field")
+  {
+    const auto sum = pcms::fusion::CreateSum(Quantity::MagneticField, terms);
+    REQUIRE(sum.GetLayout().GetNumComponents() == 3);
+    REQUIRE(sum.GetSpace().GetGeometry() == source->GetGeometry());
+    REQUIRE(MaxColumnRelativeDifference(
+              EvaluateAt(sum, points),
+              EvaluateTermsAt(Quantity::MagneticField, terms, points)) < 1e-14);
+  }
+  SECTION("poloidal flux and its gradient")
+  {
+    const auto sum = pcms::fusion::CreateSum(Quantity::PoloidalFlux, terms);
+    for (const auto op : {pcms::DifferentialOperator::Value,
+                          pcms::DifferentialOperator::Gradient}) {
+      REQUIRE(MaxColumnRelativeDifference(
+                EvaluateAt(sum, points, op),
+                EvaluateTermsAt(Quantity::PoloidalFlux, terms, points, op)) <
+              1e-14);
+    }
+  }
+}
+
+TEST_CASE("pcms::fusion::CreateSum of one term is CreateFunction")
+{
+  const std::shared_ptr<const pcms::fusion::Source> source =
+    pcms::fusion::Open(pcms::fusion::Format::M3DC1, M3DC1File);
+  const pcms::fusion::Options options{.timeslice = 1, .linear_scale = 10.};
+  const auto points = M3DC1Grid();
+  const auto sum = EvaluateAt(
+    pcms::fusion::CreateSum(Quantity::MagneticField, {{source, options}}),
+    points);
+  const auto one = EvaluateAt(
+    source->CreateFunction(Quantity::MagneticField, options), points);
+  const auto doubled = EvaluateAt(
+    pcms::fusion::CreateSum(Quantity::MagneticField, {{source, options, 2.}}),
+    points);
+  for (size_t i = 0; i < one.extent(0); ++i) {
+    for (size_t c = 0; c < 3; ++c) {
+      REQUIRE(sum(i, c) == one(i, c));
+      REQUIRE(doubled(i, c) == 2. * one(i, c));
+    }
+  }
+}
+
+TEST_CASE("pcms::fusion::CreateSum needs the terms of one source")
+{
+  const std::shared_ptr<const pcms::fusion::Source> m3dc1 =
+    pcms::fusion::Open(pcms::fusion::Format::M3DC1, M3DC1File);
+  const std::shared_ptr<const pcms::fusion::Source> again =
+    pcms::fusion::Open(pcms::fusion::Format::M3DC1, M3DC1File);
+  const std::shared_ptr<const pcms::fusion::Source> geqdsk =
+    pcms::fusion::Open(pcms::fusion::Format::GEQDSK, GeqdskFile);
+  REQUIRE_THROWS_WITH(
+    pcms::fusion::CreateSum(Quantity::MagneticField, {{m3dc1}, {geqdsk}}),
+    ContainsSubstring("sources on different spaces"));
+  REQUIRE_THROWS_WITH(
+    pcms::fusion::CreateSum(Quantity::MagneticField, {{m3dc1}, {again}}),
+    ContainsSubstring("sources on different spaces"));
+  REQUIRE_THROWS_WITH(pcms::fusion::CreateSum(Quantity::MagneticField, {}),
+                      ContainsSubstring("no terms"));
+}

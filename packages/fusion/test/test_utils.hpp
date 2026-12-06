@@ -15,6 +15,9 @@
 #include <pcms/geometry/geometry.hpp>
 #include <pcms/utility/arrays.hpp>
 #include <pcms/utility/memory_spaces.hpp>
+#include <pcms/fusion/fusion.hpp>
+#include <algorithm>
+#include <cmath>
 #include <memory>
 #include <vector>
 
@@ -123,6 +126,49 @@ inline Kokkos::View<Real**, HostMemorySpace> EvaluateGradientAt(
   const pcms::Function<Real>& function, const std::vector<Real>& points)
 {
   return EvaluateAt(function, points, pcms::DifferentialOperator::Gradient);
+}
+
+/// `op` of the weighted sum of the terms' quantities at `points`, each
+/// term's function evaluated on its own.
+inline Kokkos::View<Real**, HostMemorySpace> EvaluateTermsAt(
+  Quantity quantity, const std::vector<SumTerm>& terms,
+  const std::vector<Real>& points,
+  pcms::DifferentialOperator op = pcms::DifferentialOperator::Value)
+{
+  Kokkos::View<Real**, HostMemorySpace> sum;
+  for (const auto& term : terms) {
+    const auto values = EvaluateAt(
+      term.source->CreateFunction(quantity, term.options), points, op);
+    if (sum.extent(0) == 0) {
+      sum = Kokkos::View<Real**, HostMemorySpace>("sum", values.extent(0),
+                                                  values.extent(1));
+    }
+    for (size_t i = 0; i < values.extent(0); ++i) {
+      for (size_t c = 0; c < values.extent(1); ++c) {
+        sum(i, c) += term.weight * values(i, c);
+      }
+    }
+  }
+  return sum;
+}
+
+/// The largest difference of `a` and `b` (host rows of equal extents)
+/// relative to the largest magnitude of its column in `b`.
+template <typename A, typename B>
+Real MaxColumnRelativeDifference(const A& a, const B& b)
+{
+  Real worst = 0;
+  for (size_t c = 0; c < b.extent(1); ++c) {
+    Real scale = 0;
+    for (size_t i = 0; i < b.extent(0); ++i) {
+      scale = std::max(scale, std::abs(b(i, c)));
+    }
+    for (size_t i = 0; i < b.extent(0); ++i) {
+      const Real d = std::abs(a(i, c) - b(i, c));
+      worst = std::max(worst, scale > 0 ? d / scale : d);
+    }
+  }
+  return worst;
 }
 
 } // namespace pcms::fusion::test

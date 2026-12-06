@@ -181,6 +181,25 @@ public:
     Quantity quantity, const Options& options = {}) const = 0;
 };
 
+/// A term of CreateSum: `weight` times the quantity of `source` with
+/// `options`.
+struct SumTerm
+{
+  std::shared_ptr<const Source> source;
+  Options options;
+  Real weight = 1;
+};
+
+/// The weighted sum of `quantity` over `terms` as one function on their
+/// source's geometry, e.g. an equilibrium and a scaled perturbation. Native
+/// sources sum the stored coefficients; Fusion-IO 1.x sources sum the values
+/// point by point. One term of weight 1 is its CreateFunction.
+/// @throws if `terms` is empty, the terms are of different sources (sources on
+///         different spaces must be transferred onto a shared space first),
+///         or the source cannot sum the quantity (NIMROD sources)
+[[nodiscard]] pcms::Function<Real> CreateSum(Quantity quantity,
+                                             const std::vector<SumTerm>& terms);
+
 /// How the functions of a source opened with Open are evaluated.
 enum class Evaluation
 {
