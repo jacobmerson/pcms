@@ -9,7 +9,7 @@
 // Fusion-IO call per point, while this integrates all of a rank's field lines
 // together, with one batched evaluation per RK4 stage, and keeps them on the
 // device. All lines start at the same phi and take the same steps, so they
-// stay in lockstep; a line that leaves the domain is dropped.
+// stay in lockstep; a line that leaves the domain is masked inactive.
 //
 // Not ported: the adaptive RK(5,4) integrator (-adaptive), surfaces of seed
 // points (-ds, unimplemented in trace), and the DIII-D I-coil source
@@ -161,7 +161,6 @@ struct LineState
 };
 
 using LineStates = Kokkos::View<LineState*, pcms::DeviceMemorySpace>;
-using LineIndices = Kokkos::View<const int*, pcms::DeviceMemorySpace>;
 using Flags = Kokkos::View<int*, pcms::DeviceMemorySpace>;
 
 /// What the last RK4 stage of a step does besides advancing the lines.
@@ -179,12 +178,12 @@ struct StepEnd
 
 /// The lines' positions as the points at `phi`; inactive lines at `axis`,
 /// inside the domain, where their values are ignored.
-void WritePoints(const LineStates& lines, const LineIndices& batch, Real phi,
-                 Kokkos::Array<Real, 2> axis, const DeviceReals& points)
+void WritePoints(const LineStates& lines, Real phi, Kokkos::Array<Real, 2> axis,
+                 const DeviceReals& points)
 {
   ForEach(
-    "fio_trace::WritePoints", batch.extent(0), KOKKOS_LAMBDA(size_t m) {
-      const auto& line = lines(batch(m));
+    "fio_trace::WritePoints", lines.extent(0), KOKKOS_LAMBDA(size_t m) {
+      const auto& line = lines(m);
       points(m, 0) = line.active ? line.R : axis[0];
       points(m, 1) = phi;
       points(m, 2) = line.active ? line.Z : axis[1];
@@ -196,17 +195,17 @@ void WritePoints(const LineStates& lines, const LineIndices& batch, Real phi,
 /// the next step after the last stage. A line where `b` is NaN is lost at its
 /// position before the step. The last stage advances the lines and does
 /// trace's bookkeeping (`end`).
-void Stage(const LineStates& lines, const LineIndices& batch, int stage,
-           Real dphi, const DeviceReals& b, const DeviceReals& points,
-           Real next_phi, Kokkos::Array<Real, 2> axis, const StepEnd& end,
+void Stage(const LineStates& lines, int stage, Real dphi, const DeviceReals& b,
+           const DeviceReals& points, Real next_phi,
+           Kokkos::Array<Real, 2> axis, const StepEnd& end,
            const DeviceReals& crossing, const Flags& crossed)
 {
   // the next stage's point is y + a k, and the step adds sum w k
   const Real a = stage == 2 ? 1. : 0.5;
   const Real w = stage == 0 || stage == 3 ? 1. / 6. : 1. / 3.;
   ForEach(
-    "fio_trace::Stage", batch.extent(0), KOKKOS_LAMBDA(size_t m) {
-      auto& line = lines(batch(m));
+    "fio_trace::Stage", lines.extent(0), KOKKOS_LAMBDA(size_t m) {
+      auto& line = lines(m);
       if (line.active && (Kokkos::isnan(b(m, 0)) || Kokkos::isnan(b(m, 1)) ||
                           Kokkos::isnan(b(m, 2)))) {
         line.active = false;
@@ -266,36 +265,12 @@ void Stage(const LineStates& lines, const LineIndices& batch, int stage,
     });
 }
 
-/// The active lines of `batch`, in order, in the first rows of `kept`.
-/// @return their number
-long KeepActive(const LineStates& lines, const LineIndices& batch,
-                const Kokkos::View<int*, pcms::DeviceMemorySpace>& kept)
-{
-  long total = 0;
-  Kokkos::parallel_scan(
-    "fio_trace::KeepActive",
-    Kokkos::RangePolicy<pcms::DeviceMemorySpace::execution_space>(
-      0, batch.extent(0)),
-    KOKKOS_LAMBDA(size_t m, long& offset, bool final) {
-      const int l = batch(m);
-      if (lines(l).active) {
-        if (final) {
-          kept(offset) = l;
-        }
-        ++offset;
-      }
-    },
-    total);
-  return total;
-}
-
 /// Field lines integrated together in phi (trace_integrator::integrate with
 /// step_rk4, one line per seed point), on the device. Each RK4 stage locates
 /// its points, evaluates the field there and runs one kernel that consumes it
-/// in place and writes the next stage's points. The host copies a plane's
-/// crossings after the step that crosses it, and reads the number of active
-/// lines once per toroidal transit, to drop the lost ones and to stop when
-/// none is left.
+/// in place and writes the next stage's points. A lost line stays in the
+/// batch, masked inactive. The host only copies a plane's crossings after the
+/// step that crosses it.
 class FieldLines
 {
 public:
@@ -326,7 +301,7 @@ public:
   /// R, Z, theta about the axis (degrees) and normalized flux.
   std::vector<Real> punctures;
 
-  /// Integrates `lines` from phi0; lines that leave the domain are dropped.
+  /// Integrates `lines` from phi0; lines that leave the domain stop there.
   void Integrate(std::vector<Line>& lines, Real phi0)
   {
     const Real pd = p_.reverse ? -period_ : period_;
@@ -342,29 +317,24 @@ public:
     };
     times.Time(times.upload, [&]() {
       std::vector<LineState> seeds(n);
-      std::vector<int> all(n);
       for (size_t l = 0; l < n; ++l) {
         seeds[l].R = lines[l].R;
         seeds[l].Z = lines[l].Z;
-        all[l] = static_cast<int>(l);
       }
       states_ = LineStates("fio_trace_lines", n);
       Kokkos::deep_copy(states_,
                         Kokkos::View<const LineState*, Kokkos::HostSpace,
                                      Kokkos::MemoryUnmanaged>(seeds.data(), n));
-      const Kokkos::View<int*, pcms::DeviceMemorySpace> batch("fio_trace_batch",
-                                                              n);
-      Kokkos::deep_copy(
-        batch,
-        Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(
-          all.data(), n));
-      batch_ = batch;
-      Resize(n);
-      WritePoints(states_, batch_, step_phi(phi0), Axis(), points_);
+      points_ = DeviceReals("fio_trace_points", n, 3);
+      b_ = DeviceReals("fio_trace_field", n, 3);
+      crossing_ = DeviceReals("fio_trace_crossing", n, 3);
+      crossed_ = Flags("fio_trace_crossed", n);
+      psi_ = DeviceReals("fio_trace_psi_norm", n, 1);
+      WritePoints(states_, step_phi(phi0), Axis(), points_);
     });
     Real phi = phi0;
     int k = 0;
-    for (int i = 0; i < steps && batch_.extent(0) > 0; ++i) {
+    for (int i = 0; i < steps; ++i) {
       Real next_phi = phi + dphi;
       if (crosses(next_phi)) {
         next_phi -= pd;
@@ -385,17 +355,14 @@ public:
       for (int stage = 0; stage < 4; ++stage) {
         Field();
         times.Time(times.integrate, [&]() {
-          Stage(states_, batch_, stage, dphi, b_, points_, stage_phi[stage],
-                Axis(), end, crossing_, crossed_);
+          Stage(states_, stage, dphi, b_, points_, stage_phi[stage], Axis(),
+                end, crossing_, crossed_);
         });
       }
-      evaluations += 4 * static_cast<long>(batch_.extent(0));
+      evaluations += 4 * static_cast<long>(n);
       phi += dphi;
       if (plot) {
         Puncture(pl, lines);
-      }
-      if (end.transit) {
-        DropInactive(step_phi(phi));
       }
     }
     Kokkos::View<LineState*, Kokkos::HostSpace> states;
@@ -424,29 +391,6 @@ public:
   long evaluations = 0;
 
 private:
-  // Sizes the rows of a batch of n lines.
-  void Resize(size_t n)
-  {
-    points_ = DeviceReals("fio_trace_points", n, 3);
-    b_ = DeviceReals("fio_trace_field", n, 3);
-    crossing_ = DeviceReals("fio_trace_crossing", n, 3);
-    crossed_ = Flags("fio_trace_crossed", n);
-    psi_ = DeviceReals("fio_trace_psi_norm", n, 1);
-  }
-
-  // Drops the lost lines from the batch, writing the others' points at phi.
-  void DropInactive(Real phi)
-  {
-    const Kokkos::View<int*, pcms::DeviceMemorySpace> kept("fio_trace_batch",
-                                                           batch_.extent(0));
-    const auto active = static_cast<size_t>(KeepActive(states_, batch_, kept));
-    if (active < batch_.extent(0)) {
-      batch_ = Kokkos::subview(kept, Kokkos::make_pair(size_t{0}, active));
-      Resize(active);
-      WritePoints(states_, batch_, phi, Axis(), points_);
-    }
-  }
-
   // The magnetic axis, where lost lines are evaluated.
   [[nodiscard]] Kokkos::Array<Real, 2> Axis() const { return field_.axis; }
 
@@ -472,18 +416,16 @@ private:
     }
     decltype(Kokkos::create_mirror_view(crossing_)) crossing, psi;
     decltype(Kokkos::create_mirror_view(crossed_)) crossed;
-    Kokkos::View<const int*, Kokkos::HostSpace> batch;
     times.Time(times.download, [&]() {
       crossing =
         Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, crossing_);
       crossed =
         Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, crossed_);
       psi = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, psi_);
-      batch = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, batch_);
     });
     const Real R0 = field_.axis[0];
     const Real Z0 = field_.axis[1];
-    for (size_t m = 0; m < batch.extent(0); ++m) {
+    for (size_t m = 0; m < lines.size(); ++m) {
       if (crossed(m) == 0) {
         continue;
       }
@@ -491,8 +433,8 @@ private:
       const Real theta = std::atan2(Z - Z0, R - R0) * 180. / Pi;
       punctures.insert(
         punctures.end(),
-        {static_cast<Real>(lines[batch(m)].surface), pl * 180. / Pi, R, Z,
-         theta, psi_norm_points_ && !std::isnan(psi(m, 0)) ? psi(m, 0) : 0.});
+        {static_cast<Real>(lines[m].surface), pl * 180. / Pi, R, Z, theta,
+         psi_norm_points_ && !std::isnan(psi(m, 0)) ? psi(m, 0) : 0.});
     }
   }
 
@@ -505,12 +447,10 @@ private:
   std::shared_ptr<const pcms::CoordinateSystem> field_system_;
   std::optional<pcms::QueryPoints> psi_norm_points_;
   std::shared_ptr<const pcms::CoordinateSystem> psi_norm_system_;
-  // the lines, and those integrated
+  // per line: its state, the stage's point and the field there
   LineStates states_;
-  LineIndices batch_;
-  // per line of the batch: the stage's point and the field there
   DeviceReals points_, b_;
-  // per line of the batch: its crossing of a plane in the last step, whether
+  // per line: its crossing of a plane in the last step, whether
   // it crossed (was active), and the normalized flux there
   DeviceReals crossing_, psi_;
   Flags crossed_;
