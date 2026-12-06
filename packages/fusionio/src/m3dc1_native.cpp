@@ -495,10 +495,11 @@ public:
   {
   }
 
-  [[nodiscard]] ValueBasis OutputBasis(const ValueBasis& stored) const override
+protected:
+  [[nodiscard]] ValueBasis NativeBasis(const ValueBasis& stored) const override
   {
     if (Operator() != DifferentialOperator::Hessian) {
-      return PointEvaluator<Real>::OutputBasis(stored);
+      return PointEvaluator<Real>::NativeBasis(stored);
     }
     if (stored.Rank() != 0) {
       throw pcms_error("M3DC1NativeEvaluator: the Hessian of a rank-" +
@@ -511,7 +512,6 @@ public:
       stored.parity};
   }
 
-protected:
   void EvaluateImpl(const Field<Real>& field,
                     ValueView<Real, DeviceMemorySpace> values) const override
   {

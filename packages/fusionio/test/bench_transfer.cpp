@@ -163,18 +163,15 @@ TEST_CASE("Transfer benchmarks: M3D-C1 poloidal flux onto a P1 grid",
     1, 0.0);
   const pcms::OutOfBoundsPolicy fill{pcms::OutOfBoundsMode::FILL,
                                      std::numeric_limits<Real>::quiet_NaN()};
-  const auto bind = [&]() {
-    return source->GetGeometry()->Bind(
-      target->GetLayout()->GetDOFHolderCoordinates(), fill, on_plane);
-  };
+  const auto on_grid = pcms::CreateMappedSpace(psi.GetSpacePtr(), on_plane);
   REQUIRE(target->GetLayout()->GetNumDofHolder() ==
           (Divisions + 1) * (Divisions + 1));
   BENCHMARK("psi: Interpolator construction (FILL)")
   {
-    return pcms::CreateInterpolator<Real>(psi.GetSpacePtr(), target, bind());
+    return pcms::CreateInterpolator<Real>(on_grid, target, fill);
   };
   const auto interpolator =
-    pcms::CreateInterpolator<Real>(psi.GetSpacePtr(), target, bind());
+    pcms::CreateInterpolator<Real>(on_grid, target, fill);
   auto psi_t = target->CreateFunction<Real>("psi");
   BENCHMARK("psi: Interpolator apply")
   {

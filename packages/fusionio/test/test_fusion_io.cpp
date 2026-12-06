@@ -441,16 +441,12 @@ TEST_CASE("Fusion-IO gradients")
       "B", pcms::ValueBasis{system, pcms::ComponentScaling::Physical,
                             pcms::values::Vector});
 
-    // The flux, its gradient and the field share one search of the grid
-    // points.
-    const auto bound = source->GetGeometry()->Bind(
-      value_space->GetLayout()->GetDOFHolderCoordinates());
-    pcms::CreateInterpolator<Real>(psi.GetSpacePtr(), value_space, bound)
+    pcms::CreateInterpolator<Real>(psi.GetSpacePtr(), value_space)
       ->Apply(psi, psi_t);
     pcms::CreateInterpolator<Real>(pcms::Gradient(psi.GetSpacePtr()),
-                                   vector_space, bound)
+                                   vector_space)
       ->Apply(psi, grad_psi_t);
-    pcms::CreateInterpolator<Real>(b.GetSpacePtr(), vector_space, bound)
+    pcms::CreateInterpolator<Real>(b.GetSpacePtr(), vector_space)
       ->Apply(b, b_t);
 #ifdef PCMS_ENABLE_UNITS
     // Ensure that a transfer into a field of other units throws
@@ -460,7 +456,7 @@ TEST_CASE("Fusion-IO gradients")
             .variance = pcms::values::Vector,
             .units = pcms::Units::Parse("Pa")});
     REQUIRE_THROWS(
-      pcms::CreateInterpolator<Real>(b.GetSpacePtr(), vector_space, bound)
+      pcms::CreateInterpolator<Real>(b.GetSpacePtr(), vector_space)
         ->Apply(b, b_pa));
 #endif
 
@@ -491,18 +487,19 @@ TEST_CASE("Fusion-IO gradients")
     const Real expected[3] = {
       cyl(0, 0) * std::cos(phi) - cyl(0, 1) / r * std::sin(phi),
       cyl(0, 0) * std::sin(phi) + cyl(0, 1) / r * std::cos(phi), cyl(0, 2)};
-    // The points are mapped to the source's (R, phi, Z) by the bind, and the
-    // gradient is the space's operator or an operator source over it.
+    // The points are mapped to the source's (R, phi, Z) by the mapped space,
+    // and the gradient is its operator or an operator source over it.
     const auto coords = fusionio::test::CreateDeviceCoordinateView(
       {r * std::cos(phi), r * std::sin(phi), z}, pcms::csys::CreateCartesian(3),
       3);
-    const auto bound = source->GetGeometry()->Bind(
-      coords.coordinate_view, {}, pcms::CreateCartesianToCylindrical());
+    const auto mapped = pcms::CreateMappedSpace(
+      psi.GetSpacePtr(), pcms::CreateCartesianToCylindrical());
+    const auto bound = mapped->GetGeometry()->Bind(coords.coordinate_view);
     std::vector<std::unique_ptr<pcms::PointEvaluator<Real>>> evaluators;
-    evaluators.push_back(psi.GetSpace().CreatePointEvaluator<Real>(
+    evaluators.push_back(mapped->CreatePointEvaluator<Real>(
       bound, pcms::DifferentialOperator::Gradient));
     evaluators.push_back(
-      pcms::Gradient(psi.GetSpacePtr())->CreatePointEvaluator<Real>(bound));
+      pcms::Gradient(mapped)->CreatePointEvaluator<Real>(bound));
     for (const auto& evaluator : evaluators) {
       const ValueBasis basis =
         evaluator->OutputBasis(psi.GetData().GetValueBasis());
