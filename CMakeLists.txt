@@ -79,6 +79,12 @@ option(PCMS_ENABLE_C
 option(PCMS_ENABLE_FORTRAN "Fortran API (needs C)" OFF)
 option(PCMS_ENABLE_PYTHON "Python module (needs pybind11)" OFF)
 option(PCMS_ENABLE_EXAMPLES "Build the in-tree examples" OFF)
+# The packages in packages/ build either here or standalone on an installed
+# PCMS; both ways install the same CMake package (pcms_bout, pcms_fusion).
+option(PCMS_ENABLE_BOUT "BOUT++ grids package pcms::bout (packages/bout)" OFF)
+option(PCMS_ENABLE_FUSION
+       "Fusion codes' fields package pcms::fusion (packages/fusion; needs Fusion-IO 1.x)"
+       OFF)
 option(PCMS_ENABLE_PRINT "PCMS print statements enabled" ON)
 
 # Options with no effect any more
@@ -306,6 +312,12 @@ if(BUILD_TESTING)
   add_subdirectory(test)
 endif()
 add_subdirectory(tools)
+if(PCMS_ENABLE_BOUT)
+  add_subdirectory(packages/bout)
+endif()
+if(PCMS_ENABLE_FUSION)
+  add_subdirectory(packages/fusion)
+endif()
 if(PCMS_ENABLE_EXAMPLES)
   add_subdirectory(examples)
 endif()

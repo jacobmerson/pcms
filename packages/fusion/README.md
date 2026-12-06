@@ -5,6 +5,14 @@ Fusion-IO 1.x, NIMROD through nimeval) as PCMS functions:
 `include/pcms/fusion/fusion.hpp` is the API. This page maps Fusion-IO 1.x's
 utilities to it.
 
+## Building
+
+In a PCMS build, `-DPCMS_ENABLE_FUSION=ON` (with `PCMS_ENABLE_OMEGA_H` for the
+native evaluator and `fusionio_DIR` for Fusion-IO 1.x); standalone, against an
+installed PCMS, `cmake -S packages/fusion -B build -Dpcms_ROOT=<pcms install
+prefix>`. Both install the CMake package `pcms_fusion` (target `pcms::fusion`);
+the tests need `PCMS_FUSION_TEST_DATA_DIR` (Fusion-IO's `examples/data`).
+
 ## Components
 
 Each component is a CMake option; one whose prerequisite is missing is a

@@ -67,17 +67,25 @@ FIO1=$W/fio1
 
 ## 4. This package (native on)
 
+Standalone, against the PCMS installed in step 2:
+
 ```sh
 cmake -S <pcms>/packages/fusion -B $W/build-fio2 -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CXX_COMPILER=$(which mpicxx) \
-  -Dpcms_DIR=$W/pcms/lib64/cmake/pcms -Dfusionio_DIR=$FIO1/lib/cmake \
-  -DFUSIONIO_ENABLE_NATIVE=ON -DFUSIONIO_ENABLE_NIMROD=OFF \
-  -DFUSIONIO_TEST_DATA_DIR=$W/fusion-io-src/examples/data
+  -Dpcms_ROOT=$W/pcms -Dfusionio_DIR=$FIO1/lib/cmake \
+  -DPCMS_FUSION_ENABLE_NATIVE=ON -DPCMS_FUSION_ENABLE_NIMROD=OFF \
+  -DPCMS_FUSION_TEST_DATA_DIR=$W/fusion-io-src/examples/data
 cmake --build $W/build-fio2 -j 8
 ```
 
-(`pcms_DIR` is `lib` or `lib64` depending on the platform.) The test data are
-Fusion-IO's examples (`examples/data/m3dc1/C1.h5`, time slices next to it).
+Or in the PCMS build of step 2 (build Fusion-IO 1.x first): add
+`-DPCMS_ENABLE_FUSION=ON -Dfusionio_DIR=$FIO1/lib/cmake
+-DPCMS_FUSION_TEST_DATA_DIR=$W/fusion-io-src/examples/data` to its configure;
+the package's binaries are then in `$W/build-pcms/packages/fusion` (the tests
+in its `test/`), and `cmake --install` installs it next to PCMS.
+
+The test data are Fusion-IO's examples (`examples/data/m3dc1/C1.h5`, time
+slices next to it).
 
 ## 5. Run and time
 

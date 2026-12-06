@@ -1,8 +1,11 @@
-# BOUT++ grids as PCMS spaces, built against an installed PCMS
+# BOUT++ grids as PCMS spaces, built standalone against an installed PCMS or
+# in a PCMS build (PCMS_ENABLE_BOUT)
 cmake_minimum_required(VERSION 3.23)
 project(pcms_bout LANGUAGES CXX)
 
-find_package(pcms REQUIRED)
+if(PROJECT_IS_TOP_LEVEL)
+  find_package(pcms REQUIRED)
+endif()
 
 add_library(pcms_bout src/grid.cpp)
 add_library(pcms::bout ALIAS pcms_bout)
@@ -20,7 +23,8 @@ target_sources(
 target_link_libraries(pcms_bout PUBLIC pcms::pcms)
 
 include(GNUInstallDirs)
-set(config_dir ${CMAKE_INSTALL_LIBDIR}/cmake/pcms_bout)
+# next to PCMS's package config, in <prefix>/lib/cmake on every platform
+set(config_dir lib/cmake/pcms_bout)
 install(
   TARGETS pcms_bout
   EXPORT pcms_bout-targets

@@ -17,10 +17,11 @@ app->ReceivePhase([&] { p.Receive(); });
 pcms::bout::CopyOut(p.GetFunction(), bout, field3d);
 ```
 
-The package builds against an installed PCMS:
+The package builds in a PCMS build (`-DPCMS_ENABLE_BOUT=ON`) or standalone
+against an installed PCMS; both install the CMake package `pcms_bout`:
 
 ```sh
-cmake -S packages/bout -B build-bout -Dpcms_DIR=<pcms>/lib/cmake/pcms
+cmake -S packages/bout -B build-bout -Dpcms_ROOT=<pcms install prefix>
 cmake --build build-bout
 ```
 

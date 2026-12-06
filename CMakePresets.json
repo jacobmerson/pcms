@@ -92,9 +92,9 @@
     },
     {
       "name": "full-static",
-      "displayName": "full without Python, static libraries and static PETSc",
+      "displayName": "full without Python, static libraries and static PETSc, with packages/bout in the build",
       "inherits": ["static", "full"],
-      "cacheVariables": { "PCMS_ENABLE_PYTHON": "OFF" }
+      "cacheVariables": { "PCMS_ENABLE_PYTHON": "OFF", "PCMS_ENABLE_BOUT": "ON" }
     }
   ],
   "buildPresets": [

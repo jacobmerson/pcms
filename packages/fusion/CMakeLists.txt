@@ -1,10 +1,9 @@
 cmake_minimum_required(VERSION 3.23)
 project(pcms_fusion VERSION 0.5.0 LANGUAGES CXX)
 
-# pcms::fusion is built on PCMS and uses only its installed (public) headers.
-# It can be built against an installed PCMS or added to a PCMS build with
-# add_subdirectory.
-if(NOT TARGET pcms::pcms)
+# pcms::fusion is built on PCMS and uses only its public headers. It builds
+# standalone against an installed PCMS or in a PCMS build (PCMS_ENABLE_FUSION).
+if(PROJECT_IS_TOP_LEVEL)
   find_package(pcms CONFIG REQUIRED)
 endif()
 # Components, as in PCMS: each is an option; one whose prerequisite is missing
@@ -98,19 +97,20 @@ endif()
 install(TARGETS pcms_fusion EXPORT pcms_fusion-targets)
 install(FILES ${PCMS_FUSION_HEADERS}
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/pcms/fusion)
+# the package config next to PCMS's, in <prefix>/lib/cmake on every platform
 install(EXPORT pcms_fusion-targets NAMESPACE pcms::
-        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/pcms_fusion)
+        DESTINATION lib/cmake/pcms_fusion)
 # the components built, for find_package(pcms_fusion COMPONENTS ...)
 configure_package_config_file(
   cmake/pcms_fusion-config.cmake.in
   ${CMAKE_CURRENT_BINARY_DIR}/pcms_fusion-config.cmake
-  INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/pcms_fusion)
+  INSTALL_DESTINATION lib/cmake/pcms_fusion)
 write_basic_package_version_file(
   ${CMAKE_CURRENT_BINARY_DIR}/pcms_fusion-config-version.cmake
   COMPATIBILITY SameMinorVersion)
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/pcms_fusion-config.cmake
               ${CMAKE_CURRENT_BINARY_DIR}/pcms_fusion-config-version.cmake
-        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/pcms_fusion)
+        DESTINATION lib/cmake/pcms_fusion)
 
 option(PCMS_FUSION_BUILD_TOOLS "Build the Fusion-IO tools (fio_trace)" ON)
 if(PCMS_FUSION_BUILD_TOOLS AND PCMS_FUSION_ENABLE_WRAPPED)
@@ -120,7 +120,9 @@ if(PCMS_FUSION_BUILD_TOOLS AND PCMS_FUSION_ENABLE_WRAPPED)
   install(TARGETS fio_trace)
 endif()
 
-include(CTest)
+if(PROJECT_IS_TOP_LEVEL)
+  include(CTest)
+endif()
 if(BUILD_TESTING)
   add_subdirectory(test)
 endif()
