@@ -351,6 +351,10 @@ void CheckL2Integrals(const Space& space, const Space& serial,
   check(integral.Inner(u, u), serial_integral.Inner(serial_u, serial_u),
         "Inner");
   check(integral.Distance(u, zero), serial_integral.Norm(serial_u), "Distance");
+  // the unit square or cube
+  check(integral.Measure(), 1.0, "Measure");
+  check(integral.RMS(u, zero), serial_integral.Norm(serial_u), "RMS");
+  check(pcms::MomentError(u, serial_u), 0.0, "MomentError");
 }
 
 void RunProjectionCases(Omega_h::Library& library, int dim, bool ghosted)
