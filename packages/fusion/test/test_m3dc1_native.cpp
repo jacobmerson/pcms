@@ -393,6 +393,66 @@ TEST_CASE("Native M3D-C1 magnetic field matches Fusion-IO 1.x")
   }
 }
 
+TEST_CASE("Native M3D-C1 sums match the sums of their terms")
+{
+  using pcms::fusion::Part;
+  using pcms::fusion::test::EvaluateTermsAt;
+  using pcms::fusion::test::MaxColumnRelativeDifference;
+  auto oracle = pcms::fusion::detail::OpenFusionIOSource(
+    pcms::fusion::Format::M3DC1, M3DC1File);
+  const std::shared_ptr<const pcms::fusion::Source> native = pcms::fusion::Open(
+    pcms::fusion::Format::M3DC1, M3DC1File, pcms::fusion::Evaluation::Native);
+  const std::shared_ptr<const pcms::fusion::Source> wrapped =
+    pcms::fusion::Open(pcms::fusion::Format::M3DC1, M3DC1File);
+  const auto points = InsideElements(*oracle->DomainMesh(), 1000);
+  // equilibrium (real fields) and n = 2 perturbations (complex fields) with
+  // phases, linear scales and weights: fio_trace's
+  // -m3dc1 C1.h5 -m3dc1 C1.h5 1 1e4 30, and a weighted total
+  const auto terms_of = [](std::shared_ptr<const pcms::fusion::Source> s) {
+    return std::vector<pcms::fusion::SumTerm>{
+      {s, {.timeslice = -1, .part = Part::Perturbed}},
+      {s,
+       {.timeslice = 1,
+        .part = Part::Perturbed,
+        .linear_scale = 1e4,
+        .phase = 0.5},
+       0.5},
+      {s, {.timeslice = 1, .linear_scale = 100., .phase = -1.}, -2.}};
+  };
+  const auto terms = terms_of(native);
+  SECTION("magnetic field")
+  {
+    const auto sum = pcms::fusion::CreateSum(Quantity::MagneticField, terms);
+    REQUIRE(sum.GetSpace().GetGeometry() == native->GetGeometry());
+    const auto values = EvaluateAt(sum, points.rpz);
+    REQUIRE(MaxColumnRelativeDifference(
+              values, EvaluateTermsAt(Quantity::MagneticField, terms,
+                                      points.rpz)) < 1e-12);
+    // and Fusion-IO 1.x's sum
+    REQUIRE(MaxColumnRelativeDifference(
+              values, EvaluateAt(pcms::fusion::CreateSum(
+                                   Quantity::MagneticField, terms_of(wrapped)),
+                                 points.rpz)) < 1e-10);
+  }
+  SECTION("scalars, their gradients and Hessians")
+  {
+    // the normalized flux has an offset
+    for (const Quantity quantity :
+         {Quantity::PoloidalFlux, Quantity::PoloidalFluxNorm}) {
+      CAPTURE(pcms::fusion::Name(quantity));
+      const auto sum = pcms::fusion::CreateSum(quantity, terms);
+      for (const auto op :
+           {DifferentialOperator::Value, DifferentialOperator::Gradient,
+            DifferentialOperator::Hessian}) {
+        CAPTURE(static_cast<int>(op));
+        REQUIRE(MaxColumnRelativeDifference(
+                  EvaluateAt(sum, points.rpz, op),
+                  EvaluateTermsAt(quantity, terms, points.rpz, op)) < 1e-12);
+      }
+    }
+  }
+}
+
 TEST_CASE("Native M3D-C1 points outside the domain")
 {
   auto oracle = pcms::fusion::detail::OpenFusionIOSource(

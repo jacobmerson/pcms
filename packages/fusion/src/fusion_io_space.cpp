@@ -701,6 +701,11 @@ Function<Real> CreateSourceSum(Quantity quantity,
   if (const auto* wrapped = dynamic_cast<const FusionIOFileSource*>(&source)) {
     return wrapped->CreateSum(quantity, terms);
   }
+#ifdef PCMS_FUSION_ENABLE_NATIVE
+  if (auto sum = CreateM3DC1NativeSum(quantity, terms)) {
+    return *std::move(sum);
+  }
+#endif
   throw pcms_error(
     "pcms::fusion::CreateSum: the source does not sum quantities");
 }

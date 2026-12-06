@@ -153,7 +153,7 @@ KOKKOS_INLINE_FUNCTION void EvaluatePolynomial(const Real* c, Real xi, Real eta,
 
 /// A stored field on the device: an m3dc1_field's coefficients, or an
 /// m3dc1_complex_field's real and imaginary ones and its toroidal wave number
-/// kphi = 2 pi ntor / period.
+/// kphi = 2 pi ntor / period, or a sum of those (see SumFields).
 struct NativeField
 {
   Coefficients real;
@@ -161,6 +161,8 @@ struct NativeField
   /// evaluates to its real part)
   Coefficients imag;
   Real kphi = 0.;
+  /// a sum's real fields, added to its toroidal mode; else empty
+  Coefficients axisymmetric;
 
   // called in kernels
   [[nodiscard]] KOKKOS_INLINE_FUNCTION bool Empty() const noexcept
@@ -173,7 +175,8 @@ struct NativeField
 /// (xi, eta) and the toroidal angle phi (the point's minus the phase): val as
 /// EvaluatePolynomial, pval the phi derivatives of its entries (OP_DP,
 /// OP_DRP, OP_DZP, ...) and ppval the second of the value (OP_DPP); the phi
-/// derivatives are zero for real fields, as in 1.x.
+/// derivatives are zero for real fields, as in 1.x. A sum's axisymmetric part
+/// adds to val.
 KOKKOS_INLINE_FUNCTION void EvaluateField(const NativeField& field, LO e,
                                           Real xi, Real eta, Real co, Real sn,
                                           Real phi, int order, Real* val,
@@ -200,6 +203,77 @@ KOKKOS_INLINE_FUNCTION void EvaluateField(const NativeField& field, LO e,
     pval[j] = -field.kphi * (vi[j] * c + vr[j] * s);
   }
   ppval = -field.kphi * field.kphi * val[0];
+  if (field.axisymmetric.extent(0) != 0) {
+    EvaluatePolynomial(&field.axisymmetric(e, 0), xi, eta, co, sn, order, vr);
+    for (int j = 0; j < 6; ++j) {
+      val[j] += vr[j];
+    }
+  }
+}
+
+/// A term of SumFields: `field` times `scale`, evaluated at phi - `phase`.
+struct ScaledField
+{
+  NativeField field;
+  Real scale = 1.;
+  Real phase = 0.;
+};
+
+using DeviceCoefficients =
+  Kokkos::View<Real**, Kokkos::LayoutRight, DeviceMemorySpace>;
+
+/// sum += a x + b y, with `sum` allocated (zero) on first use; y may be empty
+/// when b is 0.
+void Accumulate(DeviceCoefficients& sum, const Coefficients& x,
+                const Coefficients& y, Real a, Real b)
+{
+  if (sum.extent(0) == 0) {
+    sum =
+      DeviceCoefficients("m3dc1_coefficients_sum", x.extent(0), x.extent(1));
+  }
+  const DeviceCoefficients target = sum;
+  const bool with_y = b != 0.;
+  Kokkos::parallel_for(
+    "pcms::fusion::Accumulate",
+    Kokkos::MDRangePolicy<DeviceMemorySpace::execution_space, Kokkos::Rank<2>>(
+      {0, 0},
+      {static_cast<int64_t>(x.extent(0)), static_cast<int64_t>(x.extent(1))}),
+    KOKKOS_LAMBDA(const int64_t e, const int64_t j) {
+      target(e, j) += a * x(e, j) + (with_y ? b * y(e, j) : 0.);
+    });
+}
+
+/// The sum of the terms as one field: their real fields summed, and their
+/// toroidal modes, which must have one kphi, rotated by their phases
+/// (evaluating at phi - phase rotates (real, imag) by kphi phase) and summed.
+NativeField SumFields(const std::vector<ScaledField>& terms)
+{
+  DeviceCoefficients axisymmetric, real, imag;
+  NativeField sum;
+  for (const auto& term : terms) {
+    const NativeField& f = term.field;
+    if (f.imag.extent(0) == 0) {
+      Accumulate(axisymmetric, f.real, f.imag, term.scale, 0.);
+      continue;
+    }
+    if (real.extent(0) != 0 && f.kphi != sum.kphi) {
+      throw pcms_error("pcms::fusion::CreateSum: native sums of fields of "
+                       "different toroidal modes are not supported");
+    }
+    sum.kphi = f.kphi;
+    const Real c = term.scale * std::cos(f.kphi * term.phase);
+    const Real s = term.scale * std::sin(f.kphi * term.phase);
+    Accumulate(real, f.real, f.imag, c, s);
+    Accumulate(imag, f.imag, f.real, c, -s);
+  }
+  if (real.extent(0) == 0) {
+    sum.real = axisymmetric;
+    return sum;
+  }
+  sum.real = real;
+  sum.imag = imag;
+  sum.axisymmetric = axisymmetric;
+  return sum;
 }
 
 /// A native quantity. A scalar is (linfac * field + equilibrium - offset) *
@@ -1018,8 +1092,54 @@ public:
   [[nodiscard]] Function<Real> CreateFunction(
     Quantity quantity, const Options& options) const override
   {
+    return FunctionOf(quantity, Build(quantity, options));
+  }
+
+  /// The weighted sum of the terms' quantities as one native quantity, whose
+  /// fields are the sums of the terms' (B and the scalars are linear in
+  /// them); their sources are ignored.
+  [[nodiscard]] Function<Real> CreateSum(
+    Quantity quantity, const std::vector<SumTerm>& terms) const
+  {
+    std::vector<ScaledField> field, current, toroidal_term;
+    NativeQuantity sum;
+    for (const auto& term : terms) {
+      const NativeQuantity q = Build(quantity, term.options);
+      const Real scale = term.weight * q.factor;
+      field.push_back({q.field, scale * q.linfac, q.phase});
+      if (!q.equilibrium.Empty()) {
+        field.push_back({q.equilibrium, scale, q.phase});
+      }
+      if (q.magnetic_field) {
+        current.push_back({q.current, scale * q.linfac, q.phase});
+        if (!q.current_equilibrium.Empty()) {
+          current.push_back({q.current_equilibrium, scale, q.phase});
+        }
+        if (!q.toroidal_term.Empty()) {
+          toroidal_term.push_back({q.toroidal_term, scale * q.linfac, q.phase});
+        }
+      }
+      sum.magnetic_field = q.magnetic_field;
+      sum.fprime = q.fprime;
+      sum.toroidal = q.toroidal;
+      sum.offset += scale * q.offset;
+    }
+    sum.field = SumFields(field);
+    if (sum.magnetic_field) {
+      sum.current = SumFields(current);
+    }
+    if (!toroidal_term.empty()) {
+      sum.toroidal_term = SumFields(toroidal_term);
+    }
+    return FunctionOf(quantity, std::move(sum));
+  }
+
+private:
+  // The native quantity of `quantity` with `options`.
+  NativeQuantity Build(Quantity quantity, const Options& options) const
+  {
     if (quantity == Quantity::MagneticField) {
-      return CreateMagneticField(options);
+      return MagneticField(options);
     }
     const ScalarEntry entry = Entry(quantity, options);
     const ResolvedOptions resolved = Resolve(options, entry.equilibrium_only);
@@ -1032,15 +1152,26 @@ public:
     scalar.offset = entry.offset;
     scalar.factor = entry.factor;
     scalar.phase = options.phase.value_or(0.);
-    return scalars_->CreateFunction<Real>(
-      Metadata(quantity),
-      std::make_unique<NativeQuantityData>(std::move(scalar),
-                                           QuantityBasis(quantity, nullptr)));
+    return scalar;
   }
 
-private:
+  // `q` as a function of `quantity` on the scalar or vector space.
+  Function<Real> FunctionOf(Quantity quantity, NativeQuantity q) const
+  {
+    if (q.magnetic_field) {
+      return vectors_->CreateFunction<Real>(
+        Metadata(quantity),
+        std::make_unique<NativeQuantityData>(
+          std::move(q),
+          QuantityBasis(quantity, geometry_->GetCoordinateSystem())));
+    }
+    return scalars_->CreateFunction<Real>(
+      Metadata(quantity), std::make_unique<NativeQuantityData>(
+                            std::move(q), QuantityBasis(quantity, nullptr)));
+  }
+
   // The magnetic field, as m3dc1_magnetic_field::load and eval.
-  Function<Real> CreateMagneticField(const Options& options) const
+  NativeQuantity MagneticField(const Options& options) const
   {
     const m3dc1_source& s = *m3dc1_;
     const ResolvedOptions resolved = Resolve(options, false);
@@ -1060,11 +1191,7 @@ private:
     b.factor = s.B0;
     b.phase = options.phase.value_or(0.);
     b.toroidal = s.itor == 1;
-    return vectors_->CreateFunction<Real>(
-      Metadata(Quantity::MagneticField),
-      std::make_unique<NativeQuantityData>(
-        std::move(b), QuantityBasis(Quantity::MagneticField,
-                                    geometry_->GetCoordinateSystem())));
+    return b;
   }
 
   // The stored field of a scalar quantity, as m3dc1_source::get_field.
@@ -1272,6 +1399,17 @@ std::shared_ptr<Source> CreateM3DC1NativeSource(
 {
   return std::make_shared<M3DC1NativeSource>(std::move(source),
                                              std::move(wrapped));
+}
+
+std::optional<Function<Real>> CreateM3DC1NativeSum(
+  Quantity quantity, const std::vector<SumTerm>& terms)
+{
+  const auto* native =
+    dynamic_cast<const M3DC1NativeSource*>(terms.front().source.get());
+  if (native == nullptr) {
+    return std::nullopt;
+  }
+  return native->CreateSum(quantity, terms);
 }
 
 } // namespace pcms::fusion::detail

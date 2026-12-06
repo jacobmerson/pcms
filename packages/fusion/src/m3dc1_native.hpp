@@ -15,6 +15,8 @@
 #include <Omega_h_library.hpp>
 #include <Omega_h_mesh.hpp>
 #include <memory>
+#include <optional>
+#include <vector>
 
 class m3dc1_mesh;
 
@@ -130,6 +132,11 @@ private:
 /// @throws pcms_error if the file's mesh is not a 2D M3D-C1 mesh
 std::shared_ptr<Source> CreateM3DC1NativeSource(
   std::shared_ptr<FusionIOSource> source, std::shared_ptr<Source> wrapped);
+
+/// pcms::fusion::CreateSum of the terms of a source from
+/// CreateM3DC1NativeSource; nullopt for other sources.
+[[nodiscard]] std::optional<pcms::Function<pcms::Real>> CreateM3DC1NativeSum(
+  Quantity quantity, const std::vector<SumTerm>& terms);
 
 } // namespace pcms::fusion::detail
 
