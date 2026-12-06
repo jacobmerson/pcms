@@ -503,10 +503,9 @@ TEST_CASE("Fusion-IO gradients")
     for (const auto& evaluator : evaluators) {
       const ValueBasis basis =
         evaluator->OutputBasis(psi.GetData().GetValueBasis());
-      // Physical components on an orthonormal basis: PCMS's cylindrical
-      // rotation reports them as a vector's, which are the same numbers.
+      // Cartesian components: natural and physical are the same numbers, and
+      // the mapped space reports natural ones.
       REQUIRE(basis.Rank() == 1);
-      REQUIRE(basis.scaling == pcms::ComponentScaling::Physical);
       REQUIRE(*basis.system == *pcms::csys::CreateCartesian(3));
       const auto host = fusionio::test::EvaluateWith(*evaluator, psi);
       for (int c = 0; c < 3; ++c) {

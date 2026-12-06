@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <Kokkos_Core.hpp>
@@ -478,4 +479,45 @@ TEST_CASE("Native M3D-C1 sources refuse what they do not evaluate")
   REQUIRE_THAT(
     native->GetGeometry()->GetCoordinateSystem()->PeriodicAxes().front().length,
     WithinRel(2 * std::numbers::pi, 1e-14));
+}
+
+TEST_CASE("M3D-C1 phi outside [0, period) wraps as in Fusion-IO 1.x")
+{
+  auto oracle =
+    fusionio::detail::OpenFusionIOSource(fusionio::Format::M3DC1, M3DC1File);
+  const auto inside = InsideElements(*oracle->DomainMesh(), 4);
+  // the n = 2 perturbation with the equilibrium varies along phi
+  const fusionio::Options options{.timeslice = 1, .linear_scale = 100.};
+  const auto field = oracle->GetField(
+    Quantity::MagneticField, FusionIOOptions(oracle->Get(), options));
+  const auto evaluation = GENERATE(fusionio::Evaluation::FusionIO,
+                                   fusionio::Evaluation::Native);
+  CAPTURE(evaluation == fusionio::Evaluation::Native);
+  const auto source =
+    fusionio::Open(fusionio::Format::M3DC1, M3DC1File, evaluation);
+  const auto axes = source->GetGeometry()->GetCoordinateSystem()->PeriodicAxes();
+  REQUIRE(axes.size() == 1);
+  REQUIRE(axes[0].axis == 1);
+  const Real period = axes[0].length;
+  // each point at phi below 0 and above the period, and at the phi in
+  // [0, period) both stand for
+  const Real outside[] = {-0.1, period + 0.1, -period - 0.2, 2. * period + 0.3};
+  const Real wrapped[] = {period - 0.1, 0.1, period - 0.2, 0.3};
+  RandomPoints unwrapped_points, wrapped_points;
+  for (size_t i = 0; i < inside.elements.size(); ++i) {
+    for (size_t k = 0; k < std::size(outside); ++k) {
+      const Real r = inside.rz[2 * i], z = inside.rz[2 * i + 1];
+      unwrapped_points.rpz.insert(unwrapped_points.rpz.end(),
+                                  {r, outside[k], z});
+      wrapped_points.rpz.insert(wrapped_points.rpz.end(), {r, wrapped[k], z});
+      unwrapped_points.elements.push_back(inside.elements[i]);
+      wrapped_points.elements.push_back(inside.elements[i]);
+    }
+  }
+  const auto b = source->CreateFunction(Quantity::MagneticField, options);
+  const auto at_outside = EvaluateAt(b, unwrapped_points.rpz);
+  const auto at_wrapped = EvaluateAt(b, wrapped_points.rpz);
+  const auto expected = FusionIOValues<3>(*field, wrapped_points);
+  RequireClose(at_wrapped, expected, 1e-10);
+  RequireClose(at_outside, expected, 1e-10);
 }

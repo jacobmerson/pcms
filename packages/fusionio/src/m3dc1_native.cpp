@@ -365,6 +365,9 @@ protected:
                                           mesh_->GetGeometry());
   }
 
+  // phi starts at 0, as Fusion-IO 1.x's [0, period)
+  [[nodiscard]] Real DomainStart(int /*axis*/) const override { return 0.0; }
+
 private:
   std::shared_ptr<const M3DC1NativeMesh> mesh_;
   std::shared_ptr<const CoordinateSystem> system_;

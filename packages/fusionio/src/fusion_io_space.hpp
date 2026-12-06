@@ -53,6 +53,12 @@ protected:
   [[nodiscard]] std::shared_ptr<pcms::BoundPoints> BindImpl(
     const pcms::BindRequest& request) const override;
 
+  /// phi starts at 0, as Fusion-IO 1.x's [0, period)
+  [[nodiscard]] pcms::Real DomainStart(int /*axis*/) const override
+  {
+    return 0.0;
+  }
+
 private:
   std::shared_ptr<FusionIOSource> source_;
   std::shared_ptr<const pcms::CoordinateSystem> system_;

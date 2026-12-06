@@ -249,6 +249,9 @@ protected:
                                            source_);
   }
 
+  // phi starts at 0, as Fusion-IO 1.x's [0, 2 pi)
+  [[nodiscard]] Real DomainStart(int /*axis*/) const override { return 0.0; }
+
 private:
   std::shared_ptr<NimrodSource> source_;
   std::shared_ptr<const CoordinateSystem> system_;
