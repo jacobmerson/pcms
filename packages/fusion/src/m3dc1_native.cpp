@@ -312,21 +312,27 @@ KOKKOS_INLINE_FUNCTION bool InTriangle(const Simplex<2>& t, Real x, Real z,
 }
 
 /// M3DC1Binding's CandidateMap search: per point of `rz`, the first (lowest)
-/// of its `candidates` whose triangle contains it within `tolerance`, or -1,
-/// in `elements`. With `warm`, a point whose element in `elements` (of the
-/// previous search) still contains it keeps it.
-void LocateInElementTriangles(Kokkos::View<const Real* [2]> rz,
-                              Kokkos::View<const Simplex<2>*> triangles,
-                              const CandidateMap<2>::Bins& candidates,
-                              Real tolerance, bool warm,
-                              Kokkos::View<LO*, DeviceMemorySpace> elements)
+/// triangle of its candidates in `map` that contains it within `tolerance`,
+/// or -1, in `elements`. With `warm`, a point whose element in `elements`
+/// (of the previous search) still contains it keeps it, and only the others
+/// are searched.
+/// @return the number of points not found
+LO LocateInElementTriangles(Kokkos::View<const Real* [2]> rz,
+                            Kokkos::View<const Simplex<2>*> triangles,
+                            const CandidateMap<2>& map, Real tolerance,
+                            bool warm,
+                            Kokkos::View<LO*, DeviceMemorySpace> elements)
 {
-  const auto row_map = candidates.row_map;
-  const auto entries = candidates.entries;
+  const auto grid = map.GetGrid();
+  const auto row_map = map.GetBins().row_map;
+  const auto entries = map.GetBins().entries;
   const auto num_triangles = static_cast<LO>(triangles.extent(0));
-  ForEach(
-    "M3DC1Binding::LocateInElementTriangles", static_cast<LO>(rz.extent(0)),
-    KOKKOS_LAMBDA(const LO i) {
+  LO missing = 0;
+  Kokkos::parallel_reduce(
+    "M3DC1Binding::LocateInElementTriangles",
+    Kokkos::RangePolicy<DeviceMemorySpace::execution_space>(
+      0, static_cast<LO>(rz.extent(0))),
+    KOKKOS_LAMBDA(const LO i, LO& sum) {
       const Real x = rz(i, 0);
       const Real z = rz(i, 1);
       if (warm) {
@@ -336,8 +342,9 @@ void LocateInElementTriangles(Kokkos::View<const Real* [2]> rz,
           return;
         }
       }
+      const LO cell = grid.ClosestCellID(Kokkos::Array<Real, 2>{x, z});
       LO found = -1;
-      for (auto k = row_map(i); k < row_map(i + 1); ++k) {
+      for (auto k = row_map(cell); k < row_map(cell + 1); ++k) {
         const LO e = entries(k);
         if (InTriangle(triangles(e), x, z, tolerance)) {
           found = e;
@@ -345,18 +352,8 @@ void LocateInElementTriangles(Kokkos::View<const Real* [2]> rz,
         }
       }
       elements(i) = found;
-    });
-}
-
-/// The number of `elements` that are -1 (points not found).
-LO CountMissing(Kokkos::View<const LO*, DeviceMemorySpace> elements)
-{
-  LO missing = 0;
-  Kokkos::parallel_reduce(
-    "M3DC1Binding::CountMissing",
-    Kokkos::RangePolicy<DeviceMemorySpace::execution_space>(
-      0, static_cast<LO>(elements.extent(0))),
-    KOKKOS_LAMBDA(const LO i, LO& sum) { sum += elements(i) < 0 ? 1 : 0; },
+      sum += found < 0 ? 1 : 0;
+    },
     missing);
   return missing;
 }
@@ -504,10 +501,9 @@ private:
         Kokkos::view_alloc(Kokkos::WithoutInitializing, "m3dc1_elements"), n);
     }
     ProjectToPlane(n, LocatedPointValues(), rz_, phi_);
-    const auto candidates = mesh_->GetCandidateMap().GetCandidates(rz_);
-    LocateInElementTriangles(rz_, mesh_->GetTriangles(), candidates,
-                             mesh_->SearchTolerance(), warm, point_elements_);
-    if (CountMissing(point_elements_) == 0) {
+    if (LocateInElementTriangles(
+          rz_, mesh_->GetTriangles(), mesh_->GetCandidateMap(),
+          mesh_->SearchTolerance(), warm, point_elements_) == 0) {
       elements_ = point_elements_;
       return;
     }
