@@ -7,8 +7,8 @@ utilities to it.
 
 ## Building
 
-In a PCMS build, `-DPCMS_ENABLE_FUSION=ON` (with `PCMS_ENABLE_OMEGA_H` for the
-native evaluator and `fusionio_DIR` for Fusion-IO 1.x); standalone, against an
+In a PCMS build, `-DPCMS_ENABLE_FUSION=ON` (with `fusionio_DIR` for Fusion-IO
+1.x); standalone, against an
 installed PCMS, `cmake -S packages/fusion -B build -Dpcms_ROOT=<pcms install
 prefix>`. Both install the CMake package `pcms_fusion` (target `pcms::fusion`);
 the tests need `PCMS_FUSION_TEST_DATA_DIR` (Fusion-IO's `examples/data`).
@@ -22,7 +22,7 @@ the names in the last column and fails for one that was not built.
 | Option | Default | Needs | Component |
 | --- | --- | --- | --- |
 | `PCMS_FUSION_ENABLE_WRAPPED` | on | Fusion-IO 1.x (CMake package `fusionio`) | `Wrapped` |
-| `PCMS_FUSION_ENABLE_NATIVE` | on with `WRAPPED` and Omega_h in PCMS | `WRAPPED` (1.x reads the M3D-C1 files), PCMS with `PCMS_ENABLE_OMEGA_H` | `Native` |
+| `PCMS_FUSION_ENABLE_NATIVE` | on with `WRAPPED` | `WRAPPED` (1.x reads the M3D-C1 files) | `Native` |
 | `PCMS_FUSION_ENABLE_NIMROD` | off | NIMROD's `nimeval` library (`NIMROD_DIR`) | `Nimrod` |
 
 Without `WRAPPED`, `Open` throws and `fio_trace` is not built; nothing else

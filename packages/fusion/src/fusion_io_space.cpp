@@ -732,8 +732,7 @@ std::shared_ptr<Source> Open(Format format, const std::string& path,
 #else
   throw pcms::pcms_error(
     "pcms::fusion::Open: Fusion-IO was built without native "
-    "evaluation (PCMS_FUSION_ENABLE_NATIVE, which needs "
-    "PCMS's Omega_h backend)");
+    "evaluation (PCMS_FUSION_ENABLE_NATIVE)");
 #endif
 }
 

@@ -1,18 +1,14 @@
 #include "m3dc1_native.hpp"
 #include "fusion_io_source.hpp"
 #include "host_evaluation.hpp"
-#include "pcms/backends/omega_h/omega_h.hpp"
-#include "pcms/utility/coordinate_systems/cylindrical.hpp"
-#include "pcms/utility/memory_spaces.hpp"
 #include "quantity.hpp"
-#include <Omega_h_build.hpp>
+#include "pcms/utility/memory_spaces.hpp"
 #include <algorithm>
+#include <cstdlib>
 #include <array>
 #include <cmath>
-#include <cstdlib>
 #include <map>
 #include <numbers>
-#include <numeric>
 #include <string>
 #include <tuple>
 #include <typeinfo>
@@ -353,12 +349,6 @@ KOKKOS_INLINE_FUNCTION bool InTriangle(const Simplex<2>& t, Real x, Real z,
   return true;
 }
 
-/// M3DC1Binding's CandidateMap search: per point of `rz`, the first (lowest)
-/// triangle of its candidates in `map` that contains it within `tolerance`,
-/// or -1, in `elements`. With `warm`, a point whose element in `elements`
-/// (of the previous search) still contains it keeps it, and only the others
-/// are searched.
-/// @return the number of points not found
 LO LocateInElementTriangles(Kokkos::View<const Real* [2]> rz,
                             Kokkos::View<const Simplex<2>*> triangles,
                             const CandidateMap<2>& map, Real tolerance,
@@ -517,8 +507,8 @@ private:
 
 /// (R, phi, Z) points on the native mesh of an axisymmetric M3D-C1 domain:
 /// CylindricalRThetaZ, as Fusion-IO's (R, phi, Z), with phi = theta. Bind
-/// locates the points' (R, Z) projection on the mesh's (R, Z) geometry and
-/// keeps phi. OwnerHints are ignored (they would name the mesh's elements,
+/// locates the points' (R, Z) projection in the mesh's triangles and keeps
+/// phi. OwnerHints are ignored (they would name the mesh's elements,
 /// which this geometry does not expose), and
 /// NEAREST_BOUNDARY is not supported.
 class M3DC1Geometry final : public Geometry
@@ -793,7 +783,6 @@ bool SameElements(const m3dc1_mesh& a, const m3dc1_mesh& b)
          same(a.x, b.x) && same(a.z, b.z);
 }
 
-/// The Omega_h mesh of an M3D-C1 mesh's elements, see M3DC1NativeMesh.
 /// The (R, Z) corners of each element, three per element: local (-b, 0),
 /// (a, 0), (0, c) through m3dc1_mesh::local_to_global.
 std::vector<std::array<Real, 2>> FrameCorners(const m3dc1_mesh& m3dc1)
@@ -830,7 +819,7 @@ Real NativeSearchTolerance(const m3dc1_mesh& m3dc1)
 
 /// The elements of an M3D-C1 mesh as triangles of their frames' corners, and
 /// those binned on a grid over their bounding box with as many divisions per
-/// axis as the Omega_h geometry's search.
+/// axis as PCMS's mesh searches.
 std::pair<Kokkos::View<const Simplex<2>*>, CandidateMap<2>> BinTriangles(
   const m3dc1_mesh& m3dc1, Real tolerance)
 {
@@ -863,78 +852,6 @@ std::pair<Kokkos::View<const Simplex<2>*>, CandidateMap<2>> BinTriangles(
   }
   Kokkos::View<const Simplex<2>*> shapes = triangles;
   return {shapes, CreateCandidateMap(shapes, grid, tolerance)};
-}
-
-std::unique_ptr<Omega_h::Mesh> BuildMesh(Omega_h::Library& library,
-                                         const m3dc1_mesh& m3dc1)
-{
-  const auto nelms = static_cast<size_t>(m3dc1.nelms);
-  const auto corners = FrameCorners(m3dc1);
-  // M3D-C1 files store the frames in single precision, so the corners elements
-  // share agree to about 1e-7 of the domain only. 1.x takes corners within
-  // 1e-4 of an element's a + b + c for the same (m3dc1_mesh::shared_nodes);
-  // the smallest element's bound merges them and nothing else.
-  Real smallest = m3dc1.a[0] + m3dc1.b[0] + m3dc1.c[0];
-  for (size_t e = 0; e < nelms; ++e) {
-    smallest = std::min(smallest, m3dc1.a[e] + m3dc1.b[e] + m3dc1.c[e]);
-  }
-  const Real tolerance = 1e-4 * smallest;
-  // Merge the corners within the tolerance: sorted by R, the corners within
-  // the tolerance of one precede it within a band of R.
-  std::vector<size_t> order(corners.size());
-  std::iota(order.begin(), order.end(), size_t{0});
-  std::sort(order.begin(), order.end(),
-            [&](size_t i, size_t j) { return corners[i] < corners[j]; });
-  std::vector<Omega_h::LO> vertex_of(corners.size(), -1);
-  std::vector<Real> coords;
-  for (size_t k = 0; k < order.size(); ++k) {
-    const auto& corner = corners[order[k]];
-    for (size_t j = k; j-- > 0;) {
-      const auto& other = corners[order[j]];
-      if (corner[0] - other[0] > tolerance) {
-        break;
-      }
-      if (std::abs(corner[1] - other[1]) <= tolerance) {
-        vertex_of[order[k]] = vertex_of[order[j]];
-        break;
-      }
-    }
-    if (vertex_of[order[k]] < 0) {
-      vertex_of[order[k]] = static_cast<Omega_h::LO>(coords.size() / 2);
-      coords.insert(coords.end(), {corner[0], corner[1]});
-    }
-  }
-  for (size_t e = 0; e < nelms; ++e) {
-    const auto* v = &vertex_of[3 * e];
-    if (v[0] == v[1] || v[1] == v[2] || v[0] == v[2]) {
-      throw pcms_error("pcms::fusion: M3D-C1 element " + std::to_string(e) +
-                       " is degenerate at the merge tolerance");
-    }
-  }
-  Omega_h::HostWrite<Omega_h::LO> elems2verts(
-    static_cast<Omega_h::LO>(vertex_of.size()));
-  for (size_t i = 0; i < vertex_of.size(); ++i) {
-    elems2verts[static_cast<Omega_h::LO>(i)] = vertex_of[i];
-  }
-  Omega_h::HostWrite<Omega_h::Real> vertex_coords(
-    static_cast<Omega_h::LO>(coords.size()));
-  for (size_t i = 0; i < coords.size(); ++i) {
-    vertex_coords[static_cast<Omega_h::LO>(i)] = coords[i];
-  }
-  auto mesh = std::make_unique<Omega_h::Mesh>(&library);
-  Omega_h::build_from_elems_and_coords(mesh.get(), OMEGA_H_SIMPLEX, 2,
-                                       Omega_h::LOs(elems2verts.write()),
-                                       Omega_h::Reals(vertex_coords.write()));
-  // every entity classified on its own dimension, model entity 0
-  for (Omega_h::Int dim = 0; dim <= mesh->dim(); ++dim) {
-    mesh->add_tag<Omega_h::I8>(
-      dim, "class_dim", 1,
-      Omega_h::Read<Omega_h::I8>(mesh->nents(dim), Omega_h::I8(dim)));
-    mesh->add_tag<Omega_h::ClassId>(
-      dim, "class_id", 1,
-      Omega_h::Read<Omega_h::ClassId>(mesh->nents(dim), Omega_h::ClassId(0)));
-  }
-  return mesh;
 }
 
 /// The stored field and factors Fusion-IO 1.x reads for a scalar quantity
@@ -1282,12 +1199,7 @@ private:
 } // namespace
 
 M3DC1NativeMesh::M3DC1NativeMesh(const m3dc1_mesh& mesh)
-  : library_(
-      std::make_unique<Omega_h::Library>(nullptr, nullptr, MPI_COMM_SELF)),
-    mesh_(BuildMesh(*library_, mesh)),
-    geometry_(omega_h::CreateGeometry(*mesh_, csys::CreateCylindricalRZ())),
-    period_(mesh.period),
-    tolerance_(NativeSearchTolerance(mesh))
+  : period_(mesh.period), tolerance_(NativeSearchTolerance(mesh))
 {
   std::tie(triangles_, candidates_) = BinTriangles(mesh, tolerance_);
   const auto n = static_cast<size_t>(mesh.nelms);
@@ -1304,12 +1216,6 @@ M3DC1NativeMesh::M3DC1NativeMesh(const m3dc1_mesh& mesh)
   }
   Kokkos::deep_copy(frames, host);
   frames_ = frames;
-}
-
-std::shared_ptr<const Geometry> M3DC1NativeMesh::GetGeometry() const
-{
-  // shares ownership of this object, which holds the mesh
-  return {shared_from_this(), geometry_.get()};
 }
 
 std::shared_ptr<Source> CreateM3DC1NativeSource(

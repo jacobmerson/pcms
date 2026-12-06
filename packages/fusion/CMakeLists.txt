@@ -13,9 +13,8 @@ endif()
 #            evaluates them natively. It is the CMake package fusionio; this
 #            package installs as pcms_fusion so that both can live in one prefix.
 #            Needs Fusion-IO 1.x.
-#   NATIVE   the M3D-C1 evaluator on PCMS's Omega_h geometry. Needs WRAPPED
-#            (1.x's M3D-C1 file loader reads the mesh and coefficients) and a
-#            PCMS with PCMS_ENABLE_OMEGA_H.
+#   NATIVE   the M3D-C1 evaluator on the file's triangles. Needs WRAPPED
+#            (1.x's M3D-C1 file loader reads the mesh and coefficients).
 #   NIMROD   NIMROD dumps through nimeval. Needs NIMROD's nimeval library.
 option(PCMS_FUSION_ENABLE_WRAPPED "Read and evaluate files with Fusion-IO 1.x" ON)
 if(PCMS_FUSION_ENABLE_WRAPPED)
@@ -43,24 +42,12 @@ if(PCMS_FUSION_ENABLE_NIMROD)
   message(STATUS "Found NIMROD nimeval: ${NIMROD_NIMEVAL_LIBRARY}")
 endif()
 
-# The PCMS package finds Omega_h if and only if PCMS has its Omega_h backend.
 # Without NATIVE, Open(..., Evaluation::Native) and fio_trace -native throw.
-if(PCMS_FUSION_ENABLE_WRAPPED AND TARGET Omega_h::omega_h)
-  set(PCMS_FUSION_NATIVE_DEFAULT ON)
-else()
-  set(PCMS_FUSION_NATIVE_DEFAULT OFF)
-endif()
 option(PCMS_FUSION_ENABLE_NATIVE "Build the native M3D-C1 evaluator"
-       ${PCMS_FUSION_NATIVE_DEFAULT})
-if(PCMS_FUSION_ENABLE_NATIVE)
-  if(NOT PCMS_FUSION_ENABLE_WRAPPED)
-    message(FATAL_ERROR "PCMS_FUSION_ENABLE_NATIVE needs PCMS_FUSION_ENABLE_WRAPPED "
-                        "(Fusion-IO 1.x reads the M3D-C1 files)")
-  endif()
-  if(NOT TARGET Omega_h::omega_h)
-    message(FATAL_ERROR "PCMS_FUSION_ENABLE_NATIVE needs a PCMS built with "
-                        "PCMS_ENABLE_OMEGA_H")
-  endif()
+       ${PCMS_FUSION_ENABLE_WRAPPED})
+if(PCMS_FUSION_ENABLE_NATIVE AND NOT PCMS_FUSION_ENABLE_WRAPPED)
+  message(FATAL_ERROR "PCMS_FUSION_ENABLE_NATIVE needs PCMS_FUSION_ENABLE_WRAPPED "
+                      "(Fusion-IO 1.x reads the M3D-C1 files)")
 endif()
 
 include(GNUInstallDirs)
@@ -87,7 +74,6 @@ endif()
 if(PCMS_FUSION_ENABLE_NATIVE)
   target_sources(pcms_fusion PRIVATE src/m3dc1_native.cpp)
   target_compile_definitions(pcms_fusion PRIVATE PCMS_FUSION_ENABLE_NATIVE)
-  target_link_libraries(pcms_fusion PRIVATE Omega_h::omega_h)
 endif()
 if(PCMS_FUSION_ENABLE_NIMROD)
   target_sources(pcms_fusion PRIVATE src/nimrod_space.cpp)

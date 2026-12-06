@@ -1,23 +1,21 @@
-#include "fusion_io_source.hpp"
-#include "fusion_io_space.hpp"
-#include "m3dc1_native.hpp"
-#include "test_utils.hpp"
-#include <Kokkos_Core.hpp>
-#include <Omega_h_mesh.hpp>
-#include <algorithm>
-#include <array>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
-#include <cmath>
-#include <limits>
-#include <memory>
-#include <numbers>
-#include <pcms/backends/omega_h/omega_h.hpp>
-#include <pcms/field/query_points.hpp>
+#include <Kokkos_Core.hpp>
 #include <pcms/fusion/fusion.hpp>
 #include <pcms/utility/coordinate_systems/cylindrical.hpp>
+#include <pcms/field/query_points.hpp>
+#include "fusion_io_source.hpp"
+#include "fusion_io_space.hpp"
+#include "m3dc1_native.hpp"
+#include "test_utils.hpp"
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <memory>
+#include <numbers>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -220,57 +218,46 @@ TEST_CASE("Native M3D-C1 mesh is the file's elements")
   auto source = pcms::fusion::detail::OpenFusionIOSource(
     pcms::fusion::Format::M3DC1, M3DC1File);
   const m3dc1_mesh& m3dc1 = *source->DomainMesh();
-  const auto native =
-    std::make_shared<pcms::fusion::detail::M3DC1NativeMesh>(m3dc1);
-  const auto geometry = native->GetGeometry();
-  REQUIRE(*geometry->GetCoordinateSystem() ==
-          *pcms::csys::CreateCylindricalRZ());
-  Omega_h::Mesh& mesh = native->GetMesh();
-  REQUIRE(mesh.dim() == 2);
-  REQUIRE(mesh.nelems() == m3dc1.nelms);
-  REQUIRE(native->NumElements() == m3dc1.nelms);
-  // shared corners are merged: a triangulation has about half as many
-  // vertices as triangles
-  REQUIRE(mesh.nverts() < m3dc1.nelms);
-  // and it is conforming: every interior edge has two elements
-  const auto edges2elems = mesh.ask_up(1, 2);
-  const Omega_h::HostRead<Omega_h::LO> offsets(edges2elems.a2ab);
-  int boundary_edges = 0;
-  for (int edge = 0; edge < mesh.nedges(); ++edge) {
-    const int adjacent = offsets[edge + 1] - offsets[edge];
-    REQUIRE((adjacent == 1 || adjacent == 2));
-    boundary_edges += adjacent == 1 ? 1 : 0;
-  }
-  REQUIRE(boundary_edges < mesh.nedges() / 10);
-
-  // Each element's vertices are its frame's corners, in order, up to the
-  // merge tolerance (1e-4 of the smallest a + b + c; the file stores the
-  // frames in single precision).
-  Real smallest = m3dc1.a[0] + m3dc1.b[0] + m3dc1.c[0];
-  for (int e = 0; e < m3dc1.nelms; ++e) {
-    smallest = std::min(smallest, m3dc1.a[e] + m3dc1.b[e] + m3dc1.c[e]);
-  }
-  const Real tolerance = 1e-4 * smallest;
-  const Omega_h::HostRead<Omega_h::LO> elem_verts(mesh.ask_elem_verts());
-  const Omega_h::HostRead<Omega_h::Real> coords(mesh.coords());
+  const pcms::fusion::detail::M3DC1NativeMesh native(m3dc1);
+  REQUIRE(native.NumElements() == m3dc1.nelms);
+  // each triangle is its element's frame corners, in order
+  const auto triangles = Kokkos::create_mirror_view_and_copy(
+    pcms::HostMemorySpace(), native.GetTriangles());
+  REQUIRE(triangles.extent(0) == static_cast<size_t>(m3dc1.nelms));
   for (int e = 0; e < m3dc1.nelms; ++e) {
     const auto corners = Corners(m3dc1, e);
     for (int k = 0; k < 3; ++k) {
-      const auto v = elem_verts[3 * e + k];
       CAPTURE(e, k);
-      REQUIRE_THAT(coords[2 * v], WithinAbs(corners[k][0], tolerance));
-      REQUIRE_THAT(coords[2 * v + 1], WithinAbs(corners[k][1], tolerance));
+      REQUIRE(triangles(e).vertices[k][0] == corners[k][0]);
+      REQUIRE(triangles(e).vertices[k][1] == corners[k][1]);
     }
   }
 
-  // The geometry's search finds each point in the element it was drawn in.
-  const auto points = InsideElements(m3dc1, 1000);
-  const auto bound = pcms::fusion::test::Bind(*geometry, points.rz);
-  const auto elements = Kokkos::create_mirror_view_and_copy(
-    pcms::HostMemorySpace(), pcms::omega_h::LocatedElements(*bound));
-  REQUIRE(elements.extent(0) == points.elements.size());
-  for (size_t i = 0; i < points.elements.size(); ++i) {
-    REQUIRE(elements(i) == points.elements[i]);
+  // The search finds each point in the element it was drawn in, cold and
+  // warm, and no element for a point outside the mesh.
+  auto points = InsideElements(m3dc1, 1000);
+  points.rz.insert(points.rz.end(), {100., 0.});
+  points.elements.push_back(-1);
+  const auto n = points.elements.size();
+  Kokkos::View<Real* [2]> rz("rz", n);
+  const auto host_rz = Kokkos::create_mirror_view(rz);
+  for (size_t i = 0; i < n; ++i) {
+    host_rz(i, 0) = points.rz[2 * i];
+    host_rz(i, 1) = points.rz[2 * i + 1];
+  }
+  Kokkos::deep_copy(rz, host_rz);
+  Kokkos::View<pcms::LO*, pcms::DeviceMemorySpace> elements("elements", n);
+  for (const bool warm : {false, true}) {
+    CAPTURE(warm);
+    REQUIRE(pcms::fusion::detail::LocateInElementTriangles(
+              rz, native.GetTriangles(), native.GetCandidateMap(),
+              native.SearchTolerance(), warm, elements) == 1);
+    const auto found =
+      Kokkos::create_mirror_view_and_copy(pcms::HostMemorySpace(), elements);
+    for (size_t i = 0; i < n; ++i) {
+      CAPTURE(i);
+      REQUIRE(found(i) == points.elements[i]);
+    }
   }
 }
 

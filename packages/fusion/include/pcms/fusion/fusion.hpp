@@ -221,7 +221,7 @@ enum class Evaluation
 /// cylindrical geometry are supported.
 /// @throws if `evaluation` is Native and the source cannot be evaluated
 ///         natively, or Fusion-IO was built without native evaluation
-///         (PCMS_FUSION_ENABLE_NATIVE, which needs PCMS's Omega_h backend)
+///         (PCMS_FUSION_ENABLE_NATIVE)
 std::shared_ptr<Source> Open(Format format, const std::string& path,
                              Evaluation evaluation = Evaluation::FusionIO);
 

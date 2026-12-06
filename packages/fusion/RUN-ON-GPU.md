@@ -26,15 +26,14 @@ W=$HOME/fio-gpu; mkdir -p $W
 
 ## 2. PCMS (CUDA), installed
 
-Omega_h is needed by the native evaluator (its mesh is built as an Omega_h
-mesh); units are optional.
+No mesh backend is needed (the native evaluator locates points in the
+file's triangles itself); units are optional.
 
 ```sh
 cmake -S <pcms> -B $W/build-pcms -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CXX_COMPILER=$(which mpicxx) -DCMAKE_C_COMPILER=$(which mpicc) \
   -DCMAKE_INSTALL_PREFIX=$W/pcms \
   -DBUILD_TESTING=OFF -DPCMS_ENABLE_EXAMPLES=OFF \
-  -DPCMS_ENABLE_OMEGA_H=ON -DPCMS_ENABLE_OMEGA_H_MESHFIELDS=ON \
   -DPCMS_ENABLE_UNITS=ON -DPCMS_ENABLE_SPDLOG=OFF
 cmake --build $W/build-pcms -j 8 && cmake --install $W/build-pcms
 ```
