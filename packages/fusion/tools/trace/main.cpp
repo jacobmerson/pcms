@@ -28,7 +28,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
-#include <deque>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -48,12 +48,22 @@ namespace
 using pcms::fusion::Real;
 constexpr Real Pi = std::numbers::pi;
 
+/// A source of the command line: its term of the magnetic field, its
+/// normalized flux and its magnetic axis.
 struct TraceSource
 {
-  std::shared_ptr<pcms::fusion::Source> source;
-  pcms::Function<Real> field;
+  pcms::fusion::SumTerm term;
   std::optional<pcms::Function<Real>> psi_norm;
   Real magaxis[2] = {0, 0};
+};
+
+/// What is traced: the sum of the sources' magnetic fields, and the first
+/// source's normalized flux and magnetic axis.
+struct TraceField
+{
+  pcms::Function<Real> b;
+  std::optional<pcms::Function<Real>> psi_norm;
+  Kokkos::Array<Real, 2> axis;
 };
 
 struct Parameters
@@ -277,20 +287,6 @@ long KeepActive(const LineStates& lines, const LineIndices& batch,
   return total;
 }
 
-/// sum += values
-void AddValues(const DeviceReals& sum, const DeviceReals& values)
-{
-  Kokkos::parallel_for(
-    "fio_trace::AddValues",
-    Kokkos::MDRangePolicy<pcms::DeviceMemorySpace::execution_space,
-                          Kokkos::Rank<2>>(
-      {0, 0}, {static_cast<int64_t>(values.extent(0)),
-               static_cast<int64_t>(values.extent(1))}),
-    KOKKOS_LAMBDA(const int64_t i, const int64_t c) {
-      sum(i, c) += values(i, c);
-    });
-}
-
 /// Field lines integrated together in phi (trace_integrator::integrate with
 /// step_rk4, one line per seed point), on the device. Each RK4 stage locates
 /// its points, evaluates the field there and runs one kernel that consumes it
@@ -301,24 +297,15 @@ void AddValues(const DeviceReals& sum, const DeviceReals& values)
 class FieldLines
 {
 public:
-  FieldLines(const std::vector<TraceSource>& sources, const Parameters& p,
-             Real period)
-    : sources_(sources), p_(p), period_(period)
+  FieldLines(const TraceField& field, const Parameters& p, Real period)
+    : field_(field),
+      p_(p),
+      period_(period),
+      field_points_(field_.b.GetSpace().GetGeometry(), Fill),
+      field_system_(field_.b.GetSpace().GetGeometry()->GetCoordinateSystem())
   {
-    // Sources on one geometry (the same file) share its located points.
-    std::map<const pcms::Geometry*, size_t> located;
-    for (const auto& source : sources_) {
-      const auto geometry = source.field.GetSpace().GetGeometry();
-      const auto [it, added] =
-        located.emplace(geometry.get(), field_points_.size());
-      if (added) {
-        field_points_.emplace_back(geometry, Fill);
-        systems_.push_back(geometry->GetCoordinateSystem());
-      }
-      points_of_.push_back(it->second);
-    }
-    if (sources_[0].psi_norm) {
-      const auto geometry = sources_[0].psi_norm->GetSpace().GetGeometry();
+    if (field_.psi_norm) {
+      const auto geometry = field_.psi_norm->GetSpace().GetGeometry();
       psi_norm_points_.emplace(geometry, Fill);
       psi_norm_system_ = geometry->GetCoordinateSystem();
     }
@@ -385,7 +372,7 @@ public:
                           : (phi < pl && next_phi >= pl);
       }
       k = (k + 1) % p_.steps_per_transit;
-      const StepEnd end{k == 0, sources_[0].magaxis[1], plot, (pl - phi) / dphi,
+      const StepEnd end{k == 0, field_.axis[1], plot, (pl - phi) / dphi,
                         p_.angle};
       const Real stage_phi[4] = {phi + dphi / 2., phi + dphi / 2., phi + dphi,
                                  step_phi(phi + dphi)};
@@ -436,9 +423,6 @@ private:
   {
     points_ = DeviceReals("fio_trace_points", n, 3);
     b_ = DeviceReals("fio_trace_field", n, 3);
-    if (sources_.size() > 1) {
-      values_ = DeviceReals("fio_trace_values", n, 3);
-    }
     crossing_ = DeviceReals("fio_trace_crossing", n, 3);
     crossed_ = Flags("fio_trace_crossed", n);
     psi_ = DeviceReals("fio_trace_psi_norm", n, 1);
@@ -458,28 +442,16 @@ private:
   }
 
   // The magnetic axis, where lost lines are evaluated.
-  [[nodiscard]] Kokkos::Array<Real, 2> Axis() const
-  {
-    return {sources_[0].magaxis[0], sources_[0].magaxis[1]};
-  }
+  [[nodiscard]] Kokkos::Array<Real, 2> Axis() const { return field_.axis; }
 
-  // The sum of the sources' fields at points_, in b_.
+  // The field at points_, in b_.
   void Field()
   {
     times.Time(times.locate, [&]() {
-      for (size_t g = 0; g < field_points_.size(); ++g) {
-        field_points_[g].Locate(Coordinates(systems_[g], points_));
-      }
+      field_points_.Locate(Coordinates(field_system_, points_));
     });
     times.Time(times.evaluate, [&]() {
-      for (size_t s = 0; s < sources_.size(); ++s) {
-        const auto& field = sources_[s].field;
-        auto& points = field_points_[points_of_[s]];
-        points.Evaluate(field, Values(field, s == 0 ? b_ : values_));
-        if (s > 0) {
-          AddValues(b_, values_);
-        }
-      }
+      field_points_.Evaluate(field_.b, Values(field_.b, b_));
     });
   }
 
@@ -489,7 +461,7 @@ private:
   void Puncture(Real pl, std::vector<Line>& lines)
   {
     if (psi_norm_points_) {
-      const auto& psi_norm = *sources_[0].psi_norm;
+      const auto& psi_norm = *field_.psi_norm;
       psi_norm_points_->Locate(Coordinates(psi_norm_system_, crossing_));
       psi_norm_points_->Evaluate(psi_norm, Values(psi_norm, psi_));
     }
@@ -504,8 +476,8 @@ private:
       psi = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, psi_);
       batch = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, batch_);
     });
-    const Real R0 = sources_[0].magaxis[0];
-    const Real Z0 = sources_[0].magaxis[1];
+    const Real R0 = field_.axis[0];
+    const Real Z0 = field_.axis[1];
     for (size_t m = 0; m < batch.extent(0); ++m) {
       if (crossed(m) == 0) {
         continue;
@@ -518,23 +490,20 @@ private:
     }
   }
 
-  const std::vector<TraceSource>& sources_;
+  const TraceField& field_;
   const Parameters& p_;
   Real period_;
-  // the points located on each geometry of the sources' fields with its
-  // coordinate system, the index of each source's geometry into them, and
-  // the points of the first source's normalized flux
-  std::deque<pcms::QueryPoints> field_points_;
-  std::vector<std::shared_ptr<const pcms::CoordinateSystem>> systems_;
-  std::vector<size_t> points_of_;
+  // the points located on the field's and the normalized flux's geometries,
+  // with their coordinate systems
+  pcms::QueryPoints field_points_;
+  std::shared_ptr<const pcms::CoordinateSystem> field_system_;
   std::optional<pcms::QueryPoints> psi_norm_points_;
   std::shared_ptr<const pcms::CoordinateSystem> psi_norm_system_;
   // the lines, and those integrated
   LineStates states_;
   LineIndices batch_;
-  // per line of the batch: the stage's point, the field there and a
-  // source's field
-  DeviceReals points_, b_, values_;
+  // per line of the batch: the stage's point and the field there
+  DeviceReals points_, b_;
   // per line of the batch: its crossing of a plane in the last step, whether
   // it crossed (was active), and the normalized flux there
   DeviceReals crossing_, psi_;
@@ -543,8 +512,8 @@ private:
 
 // trace's create_source: -m3dc1 <file> <ts> <factor> <shift>, -geqdsk <file>,
 // -gpec <dir>.
-// Sources given the same file share one opened source, so their fields share
-// its geometry and are evaluated at one set of located points.
+// Sources given the same file (by its canonical path) share one opened
+// source, whose terms pcms::fusion::CreateSum sums.
 using OpenSources = std::map<std::pair<pcms::fusion::Format, std::string>,
                              std::shared_ptr<pcms::fusion::Source>>;
 
@@ -556,7 +525,8 @@ TraceSource CreateSource(pcms::fusion::Format format,
     throw std::runtime_error("a file name must be provided");
   }
   const std::string path = a.empty() ? "C1.h5" : a[0];
-  auto& source = opened[{format, path}];
+  auto& source =
+    opened[{format, std::filesystem::weakly_canonical(path).string()}];
   if (source == nullptr) {
     source = pcms::fusion::Open(format, path,
                                 native && format == pcms::fusion::Format::M3DC1
@@ -585,8 +555,7 @@ TraceSource CreateSource(pcms::fusion::Format format,
   if (a.size() >= 4) {
     options.phase = std::atof(a[3].c_str()) * Pi / 180.;
   }
-  TraceSource result{source, source->CreateFunction(
-                               pcms::fusion::Quantity::MagneticField, options)};
+  TraceSource result{{source, options}};
   auto equilibrium = options;
   equilibrium.part = pcms::fusion::Part::Equilibrium;
   try {
@@ -618,7 +587,8 @@ void PrintHelp()
     << " time spent locating the points, evaluating the field, updating\n"
     << " the lines and copying them (each fenced), and -native to evaluate\n"
     << " M3D-C1 sources natively. Sources: -m3dc1 <c1_file> <ts> <factor>\n"
-    << " <shift>, -geqdsk <gfile>, -gpec <dir>.\n"
+    << " <shift>, -geqdsk <gfile>, -gpec <dir>. Several sources are summed\n"
+    << " before tracing; they must be of one file.\n"
     << std::endl;
 }
 
@@ -749,7 +719,7 @@ int Run(int argc, char* argv[], int rank, int size)
   // pcms::fusion sources are cylindrical, which trace calls toroidal.
   std::cerr << "Geometry: toroidal" << std::endl;
   const Real period = sources[0]
-                        .source->GetGeometry()
+                        .term.source->GetGeometry()
                         ->GetCoordinateSystem()
                         ->PeriodicAxes()
                         .front()
@@ -781,7 +751,15 @@ int Run(int argc, char* argv[], int rank, int size)
   for (const int s : mine) {
     lines.push_back({p.R0 + p.dR0 + p.dR * s, p.Z0 + p.dZ0 + p.dZ * s});
   }
-  FieldLines tracer(sources, p, period);
+  // the sources' fields are static, so they are summed once, before tracing
+  std::vector<pcms::fusion::SumTerm> terms;
+  for (const auto& source : sources) {
+    terms.push_back(source.term);
+  }
+  const TraceField field{
+    pcms::fusion::CreateSum(pcms::fusion::Quantity::MagneticField, terms),
+    std::move(sources[0].psi_norm), Kokkos::Array<Real, 2>{R_axis, Z_axis}};
+  FieldLines tracer(field, p, period);
   tracer.times.fence = p.timing;
   const auto start = std::chrono::steady_clock::now();
   tracer.Integrate(lines, p.phi0);
