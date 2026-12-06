@@ -736,7 +736,8 @@ std::shared_ptr<Source> Open(Format format, const std::string& path,
     throw pcms::pcms_error(
       "pcms::fusion::Open: only M3D-C1 sources are evaluated natively");
   }
-  return detail::CreateM3DC1NativeSource(std::move(source), std::move(wrapped));
+  return detail::CreateM3DC1NativeSource(std::move(source), std::move(wrapped),
+                                         path);
 #else
   if (!evaluation) {
     return wrapped;

@@ -13,6 +13,7 @@
 #include <Kokkos_Core.hpp>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 class m3dc1_mesh;
@@ -105,13 +106,15 @@ pcms::LO LocateInElementTriangles(
 /// Fusion-IO 1.x reads as one stored field (poloidal flux and its normalized
 /// form, pressures but the main ion's, densities, temperatures, resistivity,
 /// radiation, bootstrap-current terms), with Gradient and Hessian, and the
-/// magnetic field, as physical cylindrical components. Quantities, times
-/// and series are `wrapped`'s.
+/// magnetic field, as physical cylindrical components. Quantities() lists
+/// those whose stored fields the file has; times and series are `wrapped`'s.
 /// @param source an M3D-C1 source
 /// @param wrapped the Fusion-IO 1.x source of `source`
+/// @param path the file `source` reads
 /// @throws pcms_error if the file's mesh is not a 2D M3D-C1 mesh
 std::shared_ptr<Source> CreateM3DC1NativeSource(
-  std::shared_ptr<FusionIOSource> source, std::shared_ptr<Source> wrapped);
+  std::shared_ptr<FusionIOSource> source, std::shared_ptr<Source> wrapped,
+  const std::string& path);
 
 /// pcms::fusion::CreateSum of the terms of a source from
 /// CreateM3DC1NativeSource; nullopt for other sources.

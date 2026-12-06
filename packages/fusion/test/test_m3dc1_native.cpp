@@ -15,6 +15,7 @@
 #include <cmath>
 #include <memory>
 #include <numbers>
+#include <optional>
 #include <limits>
 #include <random>
 #include <string>
@@ -535,6 +536,61 @@ TEST_CASE("Native M3D-C1 sources refuse what they do not evaluate")
   REQUIRE_THAT(
     native->GetGeometry()->GetCoordinateSystem()->PeriodicAxes().front().length,
     WithinRel(2 * std::numbers::pi, 1e-14));
+}
+
+TEST_CASE("Native M3D-C1 sources list what they create")
+{
+  using pcms::fusion::Part;
+  using pcms::fusion::Species;
+  auto oracle = pcms::fusion::detail::OpenFusionIOSource(
+    pcms::fusion::Format::M3DC1, M3DC1File);
+  const auto native = pcms::fusion::Open(pcms::fusion::Format::M3DC1, M3DC1File,
+                                         pcms::fusion::Evaluation::Native);
+  const auto listed = native->Quantities();
+  const auto inside = InsideElements(*oracle->DomainMesh(), 4);
+  std::vector<Quantity> created;
+  for (int q = 0; q <= static_cast<int>(Quantity::Velocity); ++q) {
+    const auto quantity = static_cast<Quantity>(q);
+    CAPTURE(pcms::fusion::Name(quantity));
+    const auto info = std::ranges::find_if(
+      listed, [&](const auto& i) { return i.quantity == quantity; });
+    bool any = false;
+    for (const auto part : {Part::Total, Part::Perturbed, Part::Equilibrium}) {
+      for (const auto species :
+           {std::optional<Species>{}, std::optional{Species::MainIon},
+            std::optional{Species::Electron}}) {
+        for (const int timeslice : {-1, 0, 1}) {
+          try {
+            const auto f = native->CreateFunction(
+              quantity,
+              {.timeslice = timeslice, .part = part, .species = species});
+            REQUIRE(info != listed.end());
+            REQUIRE(f.GetLayout().GetNumComponents() == info->num_components);
+            const auto values = EvaluateAt(f, inside.rpz);
+            for (size_t i = 0; i < values.extent(0); ++i) {
+              for (size_t c = 0; c < values.extent(1); ++c) {
+                REQUIRE(std::isfinite(values(i, c)));
+              }
+            }
+            any = true;
+          } catch (const pcms::pcms_error&) {
+          }
+        }
+      }
+    }
+    // listed if and only if created with some options
+    REQUIRE((info != listed.end()) == any);
+    if (any) {
+      created.push_back(quantity);
+    }
+  }
+  // C1.h5's quantities without the fields 1.x does not store in it
+  // (radiation, bootstrap current) or that are not native
+  REQUIRE(created == std::vector<Quantity>{
+                       Quantity::TotalPressure, Quantity::PoloidalFlux,
+                       Quantity::PoloidalFluxNorm, Quantity::Resistivity,
+                       Quantity::Pressure, Quantity::Density,
+                       Quantity::Temperature, Quantity::MagneticField});
 }
 
 TEST_CASE("M3D-C1 sources are evaluated natively by default")

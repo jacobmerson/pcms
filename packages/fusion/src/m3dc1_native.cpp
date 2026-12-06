@@ -3,6 +3,7 @@
 #include "host_evaluation.hpp"
 #include "quantity.hpp"
 #include "pcms/utility/memory_spaces.hpp"
+#include <hdf5.h>
 #include <algorithm>
 #include <cstdlib>
 #include <array>
@@ -152,20 +153,20 @@ struct NativeField
 /// m3dc1_field::eval or m3dc1_complex_field::eval of `field` in element e at
 /// (xi, eta) and the toroidal angle phi (the point's minus the phase): val as
 /// EvaluatePolynomial, pval the phi derivatives of its entries (OP_DP,
-/// OP_DRP, OP_DZP, ...) and ppval the second of the value (OP_DPP); the phi
+/// OP_DRP, OP_DZP, ...) and ppval their second (OP_DPP, OP_DRPP, ...); the phi
 /// derivatives are zero for real fields, as in 1.x. A sum's axisymmetric part
 /// adds to val.
 KOKKOS_INLINE_FUNCTION void EvaluateField(const NativeField& field, LO e,
                                           Real xi, Real eta, Real co, Real sn,
                                           Real phi, int order, Real* val,
-                                          Real* pval, Real& ppval)
+                                          Real* pval, Real* ppval)
 {
   EvaluatePolynomial(&field.real(e, 0), xi, eta, co, sn, order, val);
   if (field.imag.extent(0) == 0) {
     for (int j = 0; j < 6; ++j) {
       pval[j] = 0.;
+      ppval[j] = 0.;
     }
-    ppval = 0.;
     return;
   }
   Real vr[6];
@@ -180,7 +181,9 @@ KOKKOS_INLINE_FUNCTION void EvaluateField(const NativeField& field, LO e,
     val[j] = vr[j] * c - vi[j] * s;
     pval[j] = -field.kphi * (vi[j] * c + vr[j] * s);
   }
-  ppval = -field.kphi * field.kphi * val[0];
+  for (int j = 0; j < 6; ++j) {
+    ppval[j] = -field.kphi * field.kphi * val[j];
+  }
   if (field.axisymmetric.extent(0) != 0) {
     EvaluatePolynomial(&field.axisymmetric(e, 0), xi, eta, co, sn, order, vr);
     for (int j = 0; j < 6; ++j) {
@@ -254,11 +257,20 @@ NativeField SumFields(const std::vector<ScaledField>& terms)
   return sum;
 }
 
+/// How a native quantity combines its stored fields.
+enum class NativeKind
+{
+  Scalar,
+  MagneticField
+};
+
+/// Stored fields per native quantity, at most.
+constexpr int NumSlots = 3;
+
 /// A native quantity. A scalar is (linfac * field + equilibrium - offset) *
 /// factor, as m3dc1_scalar_field::eval, and its derivatives the same without
 /// the offset (m3dc1_scalar_field::eval_deriv). The magnetic field is
-/// m3dc1_magnetic_field::eval with psi the field, I the current and f the
-/// toroidal term:
+/// m3dc1_magnetic_field::eval with the fields psi, I and f:
 ///   B_R   = -(dpsi/dZ) / r - d2f/dRdphi
 ///   B_phi =  I / r
 ///   B_Z   =  (dpsi/dR) / r - d2f/dZdphi
@@ -268,16 +280,12 @@ NativeField SumFields(const std::vector<ScaledField>& terms)
 /// Fields are evaluated at the point's phi minus the phase.
 struct NativeQuantity
 {
-  bool magnetic_field = false;
-  /// the scalar's stored field, or the magnetic field's psi
-  NativeField field;
-  /// `field`'s equilibrium when it is added (1.x's eqsub), otherwise empty
-  NativeField equilibrium;
-  /// the magnetic field's I, and its equilibrium when it is added
-  NativeField current;
-  NativeField current_equilibrium;
-  /// the magnetic field's f (or f') when 1.x takes it (use_f), else empty
-  NativeField toroidal_term;
+  NativeKind kind = NativeKind::Scalar;
+  /// the stored fields of the time slice (a scalar's first); empty where the
+  /// quantity has none or 1.x does not take it (f without use_f)
+  NativeField fields[NumSlots];
+  /// their equilibria where 1.x adds them (eqsub), otherwise empty
+  NativeField equilibria[NumSlots];
   bool fprime = false;
   Real linfac = 1.;
   Real offset = 0.;
@@ -565,29 +573,29 @@ void EvaluateNative(const NativeQuantity& q, int order, const Out& out,
       const Real xi = dx * co + dz * sn - frames(e, FrameB);
       const Real eta = -dx * sn + dz * co;
       const Real phi = phis(i) - q.phase;
-      const bool eqsub = !q.equilibrium.Empty();
-      Real v1[6], p1[6], pp1;
-      Real v0[6], p0[6], pp0;
-      if (q.magnetic_field) {
+      const bool eqsub = !q.equilibria[0].Empty();
+      Real v1[6], p1[6], pp1[6];
+      Real v0[6], p0[6], pp0[6];
+      if (q.kind == NativeKind::MagneticField) {
         const Real r = q.toroidal ? R : 1.;
         Real b[3];
-        EvaluateField(q.field, e, xi, eta, co, sn, phi, 1, v1, p1, pp1);
+        EvaluateField(q.fields[0], e, xi, eta, co, sn, phi, 1, v1, p1, pp1);
         b[0] = -q.linfac * v1[2] / r;
         b[2] = q.linfac * v1[1] / r;
-        EvaluateField(q.current, e, xi, eta, co, sn, phi, 0, v1, p1, pp1);
+        EvaluateField(q.fields[1], e, xi, eta, co, sn, phi, 0, v1, p1, pp1);
         b[1] = q.linfac * v1[0] / r;
-        if (!q.toroidal_term.Empty()) {
-          EvaluateField(q.toroidal_term, e, xi, eta, co, sn, phi, 1, v1, p1,
-                        pp1);
+        if (!q.fields[2].Empty()) {
+          EvaluateField(q.fields[2], e, xi, eta, co, sn, phi, 1, v1, p1, pp1);
           b[0] -= q.linfac * (q.fprime ? v1[1] : p1[1]);
           b[2] -= q.linfac * (q.fprime ? v1[2] : p1[2]);
         }
         if (eqsub) {
-          EvaluateField(q.equilibrium, e, xi, eta, co, sn, phi, 1, v0, p0, pp0);
+          EvaluateField(q.equilibria[0], e, xi, eta, co, sn, phi, 1, v0, p0,
+                        pp0);
           b[0] -= v0[2] / r;
           b[2] += v0[1] / r;
-          EvaluateField(q.current_equilibrium, e, xi, eta, co, sn, phi, 0, v0,
-                        p0, pp0);
+          EvaluateField(q.equilibria[1], e, xi, eta, co, sn, phi, 0, v0, p0,
+                        pp0);
           b[1] += v0[0] / r;
         }
         for (int c = 0; c < 3; ++c) {
@@ -595,9 +603,9 @@ void EvaluateNative(const NativeQuantity& q, int order, const Out& out,
         }
         return;
       }
-      EvaluateField(q.field, e, xi, eta, co, sn, phi, order, v1, p1, pp1);
+      EvaluateField(q.fields[0], e, xi, eta, co, sn, phi, order, v1, p1, pp1);
       if (eqsub) {
-        EvaluateField(q.equilibrium, e, xi, eta, co, sn, phi, order, v0, p0,
+        EvaluateField(q.equilibria[0], e, xi, eta, co, sn, phi, order, v0, p0,
                       pp0);
       }
       // m3dc1_scalar_field: linfac times the field plus the equilibrium,
@@ -637,7 +645,7 @@ void EvaluateNative(const NativeQuantity& q, int order, const Out& out,
       const Real f_zz = scaled(v1[5], v0[5]);
       const Real f_rphi = scaled(p1[1], p0[1]);
       const Real f_zphi = scaled(p1[2], p0[2]);
-      const Real f_phiphi = scaled(pp1, pp0);
+      const Real f_phiphi = scaled(pp1[0], pp0[0]);
       const Real h_rphi = f_rphi / R - f_phi / (R * R);
       const Real h_phiz = f_zphi / R;
       const Real h_phiphi = f_phiphi / (R * R) + f_r / R;
@@ -854,14 +862,28 @@ std::pair<Kokkos::View<const Simplex<2>*>, CandidateMap<2>> BinTriangles(
   return {shapes, CreateCandidateMap(shapes, grid, tolerance)};
 }
 
-/// The stored field and factors Fusion-IO 1.x reads for a scalar quantity
-/// (m3dc1_source::get_field), and whether it is the equilibrium only.
-struct ScalarEntry
+/// A stored field of a definition, weighted.
+struct StoredTerm
 {
   std::string name;
+  Real weight = 1.;
+};
+
+/// What a native quantity reads, as m3dc1_source::get_field and the
+/// m3dc1_fio_field's load: the stored fields of each slot of NativeQuantity
+/// (a slot's terms are summed), its factors, and whether it is the
+/// equilibrium only.
+struct Definition
+{
+  NativeKind kind = NativeKind::Scalar;
+  std::vector<StoredTerm> fields[NumSlots];
+  /// the slot of f (or f'), read only where 1.x takes it (use_f); -1: none
+  int toroidal_slot = -1;
   Real factor = 1.;
   Real offset = 0.;
   bool equilibrium_only = false;
+  /// the normalized flux: factor and offset from the flux series
+  bool flux_norm = false;
 };
 
 /// The options of a field as m3dc1_fio_field::load resolves them.
@@ -873,12 +895,51 @@ struct ResolvedOptions
   bool use_f = false;
 };
 
+/// The quantities whose definition depends on Options::species.
+constexpr bool NeedsSpecies(Quantity quantity)
+{
+  return quantity == Quantity::Pressure || quantity == Quantity::Density ||
+         quantity == Quantity::Temperature || quantity == Quantity::Velocity;
+}
+
+/// An HDF5 file open read-only, to see which stored fields it has.
+class StoredFile
+{
+public:
+  explicit StoredFile(const std::string& path)
+    : id_(H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT))
+  {
+    if (id_ < 0) {
+      throw pcms_error("pcms::fusion: could not open " + path);
+    }
+  }
+  StoredFile(const StoredFile&) = delete;
+  StoredFile& operator=(const StoredFile&) = delete;
+  ~StoredFile() { H5Fclose(id_); }
+
+  /// Whether the file has the object at `path` (e.g. "time_000/fields/psi").
+  [[nodiscard]] bool Has(const std::string& path) const
+  {
+    for (size_t end = path.find('/');; end = path.find('/', end + 1)) {
+      if (H5Lexists(id_, path.substr(0, end).c_str(), H5P_DEFAULT) <= 0) {
+        return false;
+      }
+      if (end == std::string::npos) {
+        return true;
+      }
+    }
+  }
+
+private:
+  hid_t id_;
+};
+
 /// An M3D-C1 source evaluated natively, see CreateM3DC1NativeSource.
 class M3DC1NativeSource final : public Source
 {
 public:
   M3DC1NativeSource(std::shared_ptr<FusionIOSource> source,
-                    std::shared_ptr<Source> wrapped)
+                    std::shared_ptr<Source> wrapped, const std::string& path)
     : source_(std::move(source)), wrapped_(std::move(wrapped))
   {
     if (!EvaluatesNatively(*source_)) {
@@ -896,6 +957,13 @@ public:
       std::make_shared<M3DC1NativeSpace>(geometry_, mesh_->GetFrames(), 1);
     vectors_ =
       std::make_shared<M3DC1NativeSpace>(geometry_, mesh_->GetFrames(), 3);
+    const StoredFile file(path);
+    for (int q = 0; q <= static_cast<int>(Quantity::Velocity); ++q) {
+      const auto quantity = static_cast<Quantity>(q);
+      if (Available(quantity, file)) {
+        quantities_.push_back({quantity, NumComponents(quantity)});
+      }
+    }
   }
 
   [[nodiscard]] std::shared_ptr<const Geometry> GetGeometry() const override
@@ -903,9 +971,11 @@ public:
     return geometry_;
   }
 
+  /// The quantities with a definition (for a species) whose stored fields
+  /// the file has, in a time slice where the definition reads them.
   [[nodiscard]] std::vector<QuantityInfo> Quantities() const override
   {
-    return wrapped_->Quantities();
+    return quantities_;
   }
 
   [[nodiscard]] std::vector<Real> Times() const override
@@ -931,40 +1001,31 @@ public:
   }
 
   /// The weighted sum of the terms' quantities as one native quantity, whose
-  /// fields are the sums of the terms' (B and the scalars are linear in
-  /// them); their sources are ignored.
+  /// fields are the sums of the terms' (the quantities are linear in them);
+  /// their sources are ignored.
   [[nodiscard]] Function<Real> CreateSum(
     Quantity quantity, const std::vector<SumTerm>& terms) const
   {
-    std::vector<ScaledField> field, current, toroidal_term;
+    std::vector<ScaledField> slots[NumSlots];
     NativeQuantity sum;
     for (const auto& term : terms) {
       const NativeQuantity q = Build(quantity, term.options);
       const Real scale = term.weight * q.factor;
-      field.push_back({q.field, scale * q.linfac, q.phase});
-      if (!q.equilibrium.Empty()) {
-        field.push_back({q.equilibrium, scale, q.phase});
-      }
-      if (q.magnetic_field) {
-        current.push_back({q.current, scale * q.linfac, q.phase});
-        if (!q.current_equilibrium.Empty()) {
-          current.push_back({q.current_equilibrium, scale, q.phase});
+      for (int k = 0; k < NumSlots; ++k) {
+        if (!q.fields[k].Empty()) {
+          slots[k].push_back({q.fields[k], scale * q.linfac, q.phase});
         }
-        if (!q.toroidal_term.Empty()) {
-          toroidal_term.push_back({q.toroidal_term, scale * q.linfac, q.phase});
+        if (!q.equilibria[k].Empty()) {
+          slots[k].push_back({q.equilibria[k], scale, q.phase});
         }
       }
-      sum.magnetic_field = q.magnetic_field;
+      sum.kind = q.kind;
       sum.fprime = q.fprime;
       sum.toroidal = q.toroidal;
       sum.offset += scale * q.offset;
     }
-    sum.field = SumFields(field);
-    if (sum.magnetic_field) {
-      sum.current = SumFields(current);
-    }
-    if (!toroidal_term.empty()) {
-      sum.toroidal_term = SumFields(toroidal_term);
+    for (int k = 0; k < NumSlots; ++k) {
+      sum.fields[k] = SumFields(slots[k]);
     }
     return FunctionOf(quantity, std::move(sum));
   }
@@ -973,28 +1034,51 @@ private:
   // The native quantity of `quantity` with `options`.
   NativeQuantity Build(Quantity quantity, const Options& options) const
   {
-    source_->RequireProvided(quantity);
-    if (quantity == Quantity::MagneticField) {
-      return MagneticField(options);
+    if (std::ranges::none_of(quantities_, [quantity](const auto& info) {
+          return info.quantity == quantity;
+        })) {
+      if (source_->Provides(quantity) && !Defined(quantity)) {
+        throw NotNative(quantity);
+      }
+      std::vector<std::string> available;
+      for (const auto& info : quantities_) {
+        available.emplace_back(Name(info.quantity));
+      }
+      ThrowUnknownQuantity("pcms::fusion", Name(quantity), available);
     }
-    const ScalarEntry entry = Entry(quantity, options);
-    const ResolvedOptions resolved = Resolve(options, entry.equilibrium_only);
-    NativeQuantity scalar;
-    scalar.field = Load(entry.name, resolved.time);
-    if (resolved.eqsub) {
-      scalar.equilibrium = Load(entry.name, -1);
+    const auto definition = Define(quantity, options.species);
+    if (!definition) {
+      throw NotNative(quantity);
     }
-    scalar.linfac = resolved.linfac;
-    scalar.offset = entry.offset;
-    scalar.factor = entry.factor;
-    scalar.phase = options.phase.value_or(0.);
-    return scalar;
+    const Definition& d = *definition;
+    const ResolvedOptions resolved = Resolve(options, d.equilibrium_only);
+    NativeQuantity q;
+    q.kind = d.kind;
+    for (int k = 0; k < NumSlots; ++k) {
+      if (d.fields[k].empty() || (k == d.toroidal_slot && !resolved.use_f)) {
+        continue;
+      }
+      q.fields[k] = Load(d.fields[k], resolved.time);
+      if (resolved.eqsub && k != d.toroidal_slot) {
+        q.equilibria[k] = Load(d.fields[k], -1);
+      }
+    }
+    q.linfac = resolved.linfac;
+    q.factor = d.factor;
+    q.offset = d.offset;
+    if (d.flux_norm) {
+      std::tie(q.factor, q.offset) = FluxNorm(options);
+    }
+    q.phase = options.phase.value_or(0.);
+    q.fprime = m3dc1_->ifprime != 0;
+    q.toroidal = m3dc1_->itor == 1;
+    return q;
   }
 
   // `q` as a function of `quantity` on the scalar or vector space.
   Function<Real> FunctionOf(Quantity quantity, NativeQuantity q) const
   {
-    if (q.magnetic_field) {
+    if (q.kind != NativeKind::Scalar) {
       return vectors_->CreateFunction<Real>(
         Metadata(quantity),
         std::make_unique<NativeQuantityData>(
@@ -1006,79 +1090,142 @@ private:
                             std::move(q), QuantityBasis(quantity, nullptr)));
   }
 
-  // The magnetic field, as m3dc1_magnetic_field::load and eval.
-  NativeQuantity MagneticField(const Options& options) const
+  static pcms_error NotNative(Quantity quantity)
   {
-    const m3dc1_source& s = *m3dc1_;
-    const ResolvedOptions resolved = Resolve(options, false);
-    NativeQuantity b;
-    b.magnetic_field = true;
-    if (resolved.use_f) {
-      b.fprime = s.ifprime != 0;
-      b.toroidal_term = Load(b.fprime ? "fp" : "f", resolved.time);
-    }
-    b.field = Load("psi", resolved.time);
-    b.current = Load("I", resolved.time);
-    if (resolved.eqsub) {
-      b.equilibrium = Load("psi", -1);
-      b.current_equilibrium = Load("I", -1);
-    }
-    b.linfac = resolved.linfac;
-    b.factor = s.B0;
-    b.phase = options.phase.value_or(0.);
-    b.toroidal = s.itor == 1;
-    return b;
+    return pcms_error("pcms::fusion: \"" + std::string(Name(quantity)) +
+                      "\" is not evaluated natively; open the source with "
+                      "Evaluation::FusionIO to evaluate it with Fusion-IO 1.x");
   }
 
-  // The stored field of a scalar quantity, as m3dc1_source::get_field.
-  ScalarEntry Entry(Quantity quantity, const Options& options) const
+  // The species of `quantity` to define it with: none, or each species.
+  static std::vector<std::optional<Species>> SpeciesOf(Quantity quantity)
+  {
+    if (NeedsSpecies(quantity)) {
+      return {Species::MainIon, Species::Electron};
+    }
+    return {std::nullopt};
+  }
+
+  // Whether `quantity` has a definition, for some species.
+  bool Defined(Quantity quantity) const
+  {
+    return std::ranges::any_of(SpeciesOf(quantity), [&](const auto& species) {
+      return Define(quantity, species).has_value();
+    });
+  }
+
+  // Whether `quantity` has a definition, for some species, whose stored
+  // fields `file` has: in the equilibrium, or in time slice 0 (with f where
+  // 1.x takes it); the equilibrium only in the equilibrium where the file
+  // subtracts it.
+  bool Available(Quantity quantity, const StoredFile& file) const
   {
     const m3dc1_source& s = *m3dc1_;
-    const auto species = [&]() {
-      if (!options.species) {
-        throw pcms_error("pcms::fusion: \"" + std::string(Name(quantity)) +
-                         "\" needs the species option");
+    const bool use_f = s.i3d == 1 || s.icomplex == 1;
+    const auto has = [&](const Definition& d, const std::string& slice,
+                         bool with_f) {
+      for (int k = 0; k < NumSlots; ++k) {
+        if (k == d.toroidal_slot && !with_f) {
+          continue;
+        }
+        for (const auto& term : d.fields[k]) {
+          if (!file.Has(slice + "/fields/" + term.name)) {
+            return false;
+          }
+        }
       }
-      return *options.species;
+      return true;
+    };
+    for (const auto& species : SpeciesOf(quantity)) {
+      const auto d = Define(quantity, species);
+      if (!d || (d->flux_norm && !(file.Has("scalars/psimin") &&
+                                   file.Has("scalars/psi_lcfs")))) {
+        continue;
+      }
+      if (has(*d, "equilibrium", false) ||
+          (!(d->equilibrium_only && s.eqsubtract == 1) &&
+           has(*d, "time_000", use_f))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // The definition of `quantity` for `species`, as m3dc1_source::get_field;
+  // nullopt for what is not evaluated natively.
+  // @throws if `quantity` needs a species and `species` is unset
+  std::optional<Definition> Define(Quantity quantity,
+                                   std::optional<Species> species) const
+  {
+    const m3dc1_source& s = *m3dc1_;
+    if (NeedsSpecies(quantity) && !species) {
+      throw pcms_error("pcms::fusion: \"" + std::string(Name(quantity)) +
+                       "\" needs the species option");
+    }
+    const bool electron = species == Species::Electron;
+    const auto scalar = [](std::string name, Real factor) {
+      Definition d;
+      d.fields[0] = {{std::move(name)}};
+      d.factor = factor;
+      return d;
     };
     switch (quantity) {
       case Quantity::PoloidalFlux:
-        return {"psi", 2. * std::numbers::pi * s.B0 * s.L0 * s.L0};
-      case Quantity::PoloidalFluxNorm: return FluxNormEntry(options);
-      case Quantity::TotalPressure: return {"P", s.p0};
+        return scalar("psi", 2. * std::numbers::pi * s.B0 * s.L0 * s.L0);
+      case Quantity::PoloidalFluxNorm: {
+        Definition d = scalar("psi", 1.);
+        d.flux_norm = true;
+        return d;
+      }
+      case Quantity::TotalPressure: return scalar("P", s.p0);
       case Quantity::Pressure:
-        if (species() == Species::Electron) {
-          return {"Pe", s.p0};
+        if (electron) {
+          return scalar("Pe", s.p0);
         }
         break;
       case Quantity::Density:
-        if (species() == Species::Electron) {
-          return s.version < 23 ? ScalarEntry{"den", s.n0 * s.z_ion}
-                                : ScalarEntry{"ne", s.n0};
+        if (electron && s.version < 23) {
+          return scalar("den", s.n0 * s.z_ion);
         }
-        return {"den", s.n0};
+        return scalar(electron ? "ne" : "den", s.n0);
       case Quantity::Temperature:
-        return {species() == Species::Electron ? "te" : "ti", s.temp0};
-      case Quantity::Resistivity: return {"eta", s.eta0, 0., true};
-      case Quantity::TotalRadiation: return {"kprad_rad", s.p0 / s.t0};
-      case Quantity::BootstrapCurrent: return {"JpdotB", s.J0};
-      case Quantity::BootstrapCurrentDnDpsi: return {"JpdotB_dndpsi", s.J0};
-      case Quantity::BootstrapCurrentDteDpsi: return {"JpdotB_dtedpsi", s.J0};
-      case Quantity::BootstrapCurrentDtiDpsi: return {"JpdotB_dtidpsi", s.J0};
-      case Quantity::BootstrapCurrentL31: return {"Jbs_L31", 1.};
-      case Quantity::BootstrapCurrentL32: return {"Jbs_L32", 1.};
-      case Quantity::BootstrapCurrentL34: return {"Jbs_L34", 1.};
-      case Quantity::BootstrapCurrentAlpha: return {"Jbs_alpha", 1.};
+        return scalar(electron ? "te" : "ti", s.temp0);
+      case Quantity::Resistivity: {
+        Definition d = scalar("eta", s.eta0);
+        d.equilibrium_only = true;
+        return d;
+      }
+      case Quantity::TotalRadiation: return scalar("kprad_rad", s.p0 / s.t0);
+      case Quantity::BootstrapCurrent: return scalar("JpdotB", s.J0);
+      case Quantity::BootstrapCurrentDnDpsi:
+        return scalar("JpdotB_dndpsi", s.J0);
+      case Quantity::BootstrapCurrentDteDpsi:
+        return scalar("JpdotB_dtedpsi", s.J0);
+      case Quantity::BootstrapCurrentDtiDpsi:
+        return scalar("JpdotB_dtidpsi", s.J0);
+      case Quantity::BootstrapCurrentL31: return scalar("Jbs_L31", 1.);
+      case Quantity::BootstrapCurrentL32: return scalar("Jbs_L32", 1.);
+      case Quantity::BootstrapCurrentL34: return scalar("Jbs_L34", 1.);
+      case Quantity::BootstrapCurrentAlpha: return scalar("Jbs_alpha", 1.);
+      case Quantity::MagneticField: {
+        Definition d;
+        d.kind = NativeKind::MagneticField;
+        d.fields[0] = {{"psi"}};
+        d.fields[1] = {{"I"}};
+        d.fields[2] = {{s.ifprime != 0 ? "fp" : "f"}};
+        d.toroidal_slot = 2;
+        d.factor = s.B0;
+        return d;
+      }
       default: break;
     }
-    throw pcms_error("pcms::fusion: \"" + std::string(Name(quantity)) +
-                     "\" is not evaluated natively; open the source with "
-                     "Evaluation::FusionIO to evaluate it with Fusion-IO 1.x");
+    return std::nullopt;
   }
 
-  // The normalized flux: (psi - psi_axis) / (psi_lcfs - psi_axis) at the
-  // time of the requested slice, without the offset for the perturbed part.
-  ScalarEntry FluxNormEntry(const Options& options) const
+  // The normalized flux's factor and offset: (psi - psi_axis) / (psi_lcfs -
+  // psi_axis) at the time of the requested slice, without the offset for the
+  // perturbed part.
+  std::pair<Real, Real> FluxNorm(const Options& options) const
   {
     fio_source& s = source_->Get();
     const int timeslice = options.timeslice.value_or(0);
@@ -1101,7 +1248,7 @@ private:
     const Real axis = series(FIO_MAGAXIS_PSI);
     const Real lcfs = series(FIO_LCFS_PSI);
     const bool perturbed = options.part == Part::Perturbed;
-    return {"psi", 1. / (lcfs - axis), perturbed ? 0. : axis};
+    return {1. / (lcfs - axis), perturbed ? 0. : axis};
   }
 
   // m3dc1_fio_field::load's resolution of the time slice, linear scale and
@@ -1133,6 +1280,19 @@ private:
       resolved.linfac = 1.;
     }
     return resolved;
+  }
+
+  // A slot's stored fields of time slice `time`, summed.
+  NativeField Load(const std::vector<StoredTerm>& terms, int time) const
+  {
+    if (terms.size() == 1 && terms.front().weight == 1.) {
+      return Load(terms.front().name, time);
+    }
+    std::vector<ScaledField> scaled;
+    for (const auto& term : terms) {
+      scaled.push_back({Load(term.name, time), term.weight});
+    }
+    return SumFields(scaled);
   }
 
   // The coefficients of a stored field on the device, read once.
@@ -1198,6 +1358,7 @@ private:
   std::shared_ptr<const FunctionSpace> scalars_;
   std::shared_ptr<const FunctionSpace> vectors_;
   mutable std::map<std::pair<std::string, int>, NativeField> fields_;
+  std::vector<QuantityInfo> quantities_;
 };
 
 } // namespace
@@ -1229,10 +1390,11 @@ bool EvaluatesNatively(const FusionIOSource& source)
 }
 
 std::shared_ptr<Source> CreateM3DC1NativeSource(
-  std::shared_ptr<FusionIOSource> source, std::shared_ptr<Source> wrapped)
+  std::shared_ptr<FusionIOSource> source, std::shared_ptr<Source> wrapped,
+  const std::string& path)
 {
   return std::make_shared<M3DC1NativeSource>(std::move(source),
-                                             std::move(wrapped));
+                                             std::move(wrapped), path);
 }
 
 std::optional<Function<Real>> CreateM3DC1NativeSum(
