@@ -359,6 +359,17 @@ bool FusionIOSource::Provides(Quantity quantity) const
   return std::ranges::find(quantities_, quantity) != quantities_.end();
 }
 
+void FusionIOSource::RequireProvided(Quantity quantity) const
+{
+  if (!Provides(quantity)) {
+    std::vector<std::string> available;
+    for (const Quantity known : quantities_) {
+      available.emplace_back(Name(known));
+    }
+    ThrowUnknownQuantity("pcms::fusion", Name(quantity), available);
+  }
+}
+
 FusionIOFieldPtr FusionIOSource::GetField(Quantity quantity,
                                           const fio_option_list& options) const
 {
@@ -647,13 +658,7 @@ private:
   // The source's field of a quantity with `options`.
   FusionIOFieldPtr Field(Quantity quantity, const Options& options) const
   {
-    if (!source_->Provides(quantity)) {
-      std::vector<std::string> available;
-      for (const Quantity known : source_->Quantities()) {
-        available.emplace_back(Name(known));
-      }
-      ThrowUnknownQuantity("pcms::fusion", Name(quantity), available);
-    }
+    source_->RequireProvided(quantity);
     fio_option_list fio_options;
     source_->Get().get_field_options(&fio_options);
     if (options.timeslice) {
@@ -716,7 +721,7 @@ namespace pcms::fusion
 {
 
 std::shared_ptr<Source> Open(Format format, const std::string& path,
-                             Evaluation evaluation)
+                             std::optional<Evaluation> evaluation)
 {
   auto source = detail::OpenFusionIOSource(format, path);
   auto wrapped = std::make_shared<detail::FusionIOFileSource>(source);
@@ -724,12 +729,18 @@ std::shared_ptr<Source> Open(Format format, const std::string& path,
     return wrapped;
   }
 #ifdef PCMS_FUSION_ENABLE_NATIVE
+  if (!evaluation && !detail::EvaluatesNatively(*source)) {
+    return wrapped;
+  }
   if (format != Format::M3DC1) {
     throw pcms::pcms_error(
       "pcms::fusion::Open: only M3D-C1 sources are evaluated natively");
   }
   return detail::CreateM3DC1NativeSource(std::move(source), std::move(wrapped));
 #else
+  if (!evaluation) {
+    return wrapped;
+  }
   throw pcms::pcms_error(
     "pcms::fusion::Open: Fusion-IO was built without native "
     "evaluation (PCMS_FUSION_ENABLE_NATIVE)");

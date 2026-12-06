@@ -185,8 +185,8 @@ TEST_CASE("Transfer benchmarks: M3D-C1 poloidal flux onto a P1 grid",
   grid.bot_left = {R0, Z0};
   grid.edge_length = {R1 - R0, Z1 - Z0};
   grid.divisions = {Divisions, Divisions};
-  const auto source =
-    pcms::fusion::Open(pcms::fusion::Format::M3DC1, M3DC1File);
+  const auto source = pcms::fusion::Open(pcms::fusion::Format::M3DC1, M3DC1File,
+                                         pcms::fusion::Evaluation::FusionIO);
   const auto psi = source->CreateFunction(pcms::fusion::Quantity::PoloidalFlux);
   // The grid is the poloidal plane phi = 0 of the source's (R, phi, Z): the
   // map of the bind places its points there.
@@ -232,8 +232,8 @@ TEST_CASE("Transfer benchmarks: fixed cost of one M3D-C1 point", "[!benchmark]")
   }
   BenchmarkFusionIO("1 point, B", FIO_MAGNETIC_FIELD, point);
   BenchmarkFio("1 point, B", pcms::fusion::Quantity::MagneticField, point);
-  const auto source =
-    pcms::fusion::Open(pcms::fusion::Format::M3DC1, M3DC1File);
+  const auto source = pcms::fusion::Open(pcms::fusion::Format::M3DC1, M3DC1File,
+                                         pcms::fusion::Evaluation::FusionIO);
   const auto b = source->CreateFunction(pcms::fusion::Quantity::MagneticField);
   const auto bound = pcms::fusion::test::Bind(*source->GetGeometry(), point);
   BENCHMARK("1 point, B: wrapped create evaluator")

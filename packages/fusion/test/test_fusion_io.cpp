@@ -92,8 +92,8 @@ TEST_CASE("Fusion-IO M3D-C1 fields")
 {
   auto source = pcms::fusion::detail::OpenFusionIOSource(
     pcms::fusion::Format::M3DC1, M3DC1File);
-  const auto opened =
-    pcms::fusion::Open(pcms::fusion::Format::M3DC1, M3DC1File);
+  const auto opened = pcms::fusion::Open(pcms::fusion::Format::M3DC1, M3DC1File,
+                                         pcms::fusion::Evaluation::FusionIO);
   auto psi = opened->CreateFunction(pcms::fusion::Quantity::PoloidalFlux);
   auto a = opened->CreateFunction(pcms::fusion::Quantity::VectorPotential);
   const ValueBasis basis = a.GetData().GetValueBasis();
@@ -330,7 +330,8 @@ TEST_CASE("Fusion-IO FILL finds the points the domain probe evaluates")
        {pcms::fusion::Format::GEQDSK, GeqdskFile, 0.5, 3.0, -2.0, 2.0}}));
   CAPTURE(file);
   auto source = pcms::fusion::detail::OpenFusionIOSource(format, file);
-  const auto opened = pcms::fusion::Open(format, file);
+  const auto opened =
+    pcms::fusion::Open(format, file, pcms::fusion::Evaluation::FusionIO);
   auto b = opened->CreateFunction(pcms::fusion::Quantity::MagneticField);
   constexpr int N = 24;
   std::vector<Real> points;
@@ -372,7 +373,8 @@ TEST_CASE("Fusion-IO gradients")
   SECTION("M3D-C1: the equilibrium field is the curl of the flux")
   {
     const auto source =
-      pcms::fusion::Open(pcms::fusion::Format::M3DC1, M3DC1File);
+      pcms::fusion::Open(pcms::fusion::Format::M3DC1, M3DC1File,
+                         pcms::fusion::Evaluation::FusionIO);
     const pcms::fusion::Options equilibrium{.part =
                                               pcms::fusion::Part::Equilibrium};
     auto psi =
@@ -426,7 +428,8 @@ TEST_CASE("Fusion-IO gradients")
   SECTION("M3D-C1: the flux gradient interpolates onto a grid")
   {
     const auto source =
-      pcms::fusion::Open(pcms::fusion::Format::M3DC1, M3DC1File);
+      pcms::fusion::Open(pcms::fusion::Format::M3DC1, M3DC1File,
+                         pcms::fusion::Evaluation::FusionIO);
     const pcms::fusion::Options equilibrium{.part =
                                               pcms::fusion::Part::Equilibrium};
     auto psi =
@@ -490,7 +493,8 @@ TEST_CASE("Fusion-IO gradients")
   SECTION("gradients are re-expressed in Cartesian components")
   {
     const auto source =
-      pcms::fusion::Open(pcms::fusion::Format::M3DC1, M3DC1File);
+      pcms::fusion::Open(pcms::fusion::Format::M3DC1, M3DC1File,
+                         pcms::fusion::Evaluation::FusionIO);
     auto psi = source->CreateFunction(pcms::fusion::Quantity::PoloidalFlux);
     const Real r = 1.7, phi = 2.2, z = 0.3;
     const auto cyl = EvaluateGradientAt(psi, {r, phi, z});

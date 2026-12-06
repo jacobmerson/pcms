@@ -60,7 +60,8 @@ for p in ${LINES:-4000 40000}; do
   run "1x-np$NP-$p" env OMP_NUM_THREADS=1 mpirun -np "$NP" "$TRACE" "${A[@]}"
   if [ "$WRAPPED" = 1 ]; then
     run "wrapped-np$NP-$p" env OMP_NUM_THREADS=1 \
-      mpirun -np "$NP" "$FIO" "${A[@]}" -timing
+      mpirun -np "$NP" "$FIO" "${A[@]}" -wrapped -timing
   fi
-  run "native-$p" "$FIO" "${A[@]}" -native -timing
+  # native: fio_trace's default
+  run "native-$p" "$FIO" "${A[@]}" -timing
 done

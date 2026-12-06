@@ -59,6 +59,10 @@ public:
 
   [[nodiscard]] bool Provides(Quantity quantity) const;
 
+  /// Throws, naming the quantities it provides, unless it provides
+  /// `quantity`.
+  void RequireProvided(Quantity quantity) const;
+
   /// A field of the source (a scalar if it has one) whose evaluation tells
   /// whether a point is inside the source's domain. Read on first use.
   [[nodiscard]] fio_field& DomainProbe() const;

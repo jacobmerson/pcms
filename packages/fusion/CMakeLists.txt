@@ -42,7 +42,8 @@ if(PCMS_FUSION_ENABLE_NIMROD)
   message(STATUS "Found NIMROD nimeval: ${NIMROD_NIMEVAL_LIBRARY}")
 endif()
 
-# Without NATIVE, Open(..., Evaluation::Native) and fio_trace -native throw.
+# Without NATIVE, Open(..., Evaluation::Native) throws, and Open and fio_trace
+# evaluate M3D-C1 sources with Fusion-IO 1.x by default.
 option(PCMS_FUSION_ENABLE_NATIVE "Build the native M3D-C1 evaluator"
        ${PCMS_FUSION_ENABLE_WRAPPED})
 if(PCMS_FUSION_ENABLE_NATIVE AND NOT PCMS_FUSION_ENABLE_WRAPPED)

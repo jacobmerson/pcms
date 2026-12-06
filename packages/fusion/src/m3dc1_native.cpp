@@ -881,12 +881,12 @@ public:
                     std::shared_ptr<Source> wrapped)
     : source_(std::move(source)), wrapped_(std::move(wrapped))
   {
-    m3dc1_ = dynamic_cast<m3dc1_source*>(&source_->Get());
-    const m3dc1_mesh* mesh = source_->DomainMesh();
-    if (m3dc1_ == nullptr || mesh == nullptr || m3dc1_->i3d == 1) {
+    if (!EvaluatesNatively(*source_)) {
       throw pcms_error("pcms::fusion: native evaluation needs an M3D-C1 source "
                        "with a 2D mesh");
     }
+    m3dc1_ = &dynamic_cast<m3dc1_source&>(source_->Get());
+    const m3dc1_mesh* mesh = source_->DomainMesh();
     domain_mesh_ = mesh;
     mesh_ = std::make_shared<M3DC1NativeMesh>(*mesh);
     // the wrapped source's system: its period is 1.x's FIO_PERIOD
@@ -973,6 +973,7 @@ private:
   // The native quantity of `quantity` with `options`.
   NativeQuantity Build(Quantity quantity, const Options& options) const
   {
+    source_->RequireProvided(quantity);
     if (quantity == Quantity::MagneticField) {
       return MagneticField(options);
     }
@@ -1071,7 +1072,8 @@ private:
       default: break;
     }
     throw pcms_error("pcms::fusion: \"" + std::string(Name(quantity)) +
-                     "\" is not evaluated natively");
+                     "\" is not evaluated natively; open the source with "
+                     "Evaluation::FusionIO to evaluate it with Fusion-IO 1.x");
   }
 
   // The normalized flux: (psi - psi_axis) / (psi_lcfs - psi_axis) at the
@@ -1110,7 +1112,8 @@ private:
     if (s.extsubtract == 1 && s.version < 8) {
       throw pcms_error(
         "pcms::fusion: native evaluation of files with subtracted "
-        "external fields is not supported");
+        "external fields is not supported; open the source with "
+        "Evaluation::FusionIO");
     }
     ResolvedOptions resolved;
     resolved.time = options.timeslice.value_or(0);
@@ -1152,7 +1155,8 @@ private:
       throw pcms_error("pcms::fusion: the M3D-C1 field \"" + name +
                        "\" of time slice " + std::to_string(time) +
                        " is not a 2D field; only those are evaluated "
-                       "natively");
+                       "natively (open the source with "
+                       "Evaluation::FusionIO)");
     }
     if (field->mesh != domain_mesh_ &&
         !SameElements(*field->mesh, *domain_mesh_)) {
@@ -1216,6 +1220,12 @@ M3DC1NativeMesh::M3DC1NativeMesh(const m3dc1_mesh& mesh)
   }
   Kokkos::deep_copy(frames, host);
   frames_ = frames;
+}
+
+bool EvaluatesNatively(const FusionIOSource& source)
+{
+  const auto* m3dc1 = dynamic_cast<const m3dc1_source*>(&source.Get());
+  return m3dc1 != nullptr && m3dc1->i3d != 1 && source.DomainMesh() != nullptr;
 }
 
 std::shared_ptr<Source> CreateM3DC1NativeSource(

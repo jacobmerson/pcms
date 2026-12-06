@@ -81,8 +81,9 @@ struct Parameters
   bool reverse = false;
   int nplanes = 1;
   bool timing = false;
-  // evaluate M3D-C1 sources natively (pcms::fusion::Evaluation::Native)
-  bool native = false;
+  // evaluate the sources with Fusion-IO 1.x (pcms::fusion::Evaluation::
+  // FusionIO); by default M3D-C1 sources are evaluated natively
+  bool wrapped = false;
 };
 
 /// Runs `functor(i)` for every i in [0, n) on the device.
@@ -530,7 +531,7 @@ using OpenSources = std::map<std::pair<pcms::fusion::Format, std::string>,
 
 TraceSource CreateSource(pcms::fusion::Format format,
                          const std::vector<std::string>& a, OpenSources& opened,
-                         bool native)
+                         bool wrapped)
 {
   if (a.empty() && format != pcms::fusion::Format::M3DC1) {
     throw std::runtime_error("a file name must be provided");
@@ -539,10 +540,9 @@ TraceSource CreateSource(pcms::fusion::Format format,
   auto& source =
     opened[{format, std::filesystem::weakly_canonical(path).string()}];
   if (source == nullptr) {
-    source = pcms::fusion::Open(format, path,
-                                native && format == pcms::fusion::Format::M3DC1
-                                  ? pcms::fusion::Evaluation::Native
-                                  : pcms::fusion::Evaluation::FusionIO);
+    source = wrapped ? pcms::fusion::Open(format, path,
+                                          pcms::fusion::Evaluation::FusionIO)
+                     : pcms::fusion::Open(format, path);
   }
   pcms::fusion::Options options;
   Real slice_time = 0;
@@ -593,15 +593,16 @@ void PrintHelp()
     << "Usage:\n"
     << "\tfio_trace <sources> -dR <dR> -dZ <dZ> -dR0 <dR0> -dZ0 <dZ0> /\n"
     << "\t   -p <pts> -t <trans> -s <steps> -a <angle> -phi0 <phi0> \n"
-    << "\t   -pout <pplot> -qout <qplot> -n <nplanes> -timing -native\n\n"
+    << "\t   -pout <pplot> -qout <qplot> -n <nplanes> -timing -wrapped\n\n"
     << " As Fusion-IO 1.x's trace (see trace -h), with -timing to print the\n"
     << " time spent locating the points, evaluating the field, updating\n"
-    << " the lines and copying them (each fenced), and -native to evaluate\n"
-    << " M3D-C1 sources natively. Sources: -m3dc1 <c1_file> <ts> <factor>\n"
-    << " <shift>, -geqdsk <gfile>, -gpec <dir>. Several sources are summed\n"
-    << " before tracing; they must be of one file. The punctures (-pout 1)\n"
-    << " and q (-qout 1) go to fio_trace.bp (ADIOS2); plot them with\n"
-    << " plot_trace.py fio_trace.bp.\n"
+    << " the lines and copying them (each fenced). M3D-C1 sources are\n"
+    << " evaluated natively; -wrapped evaluates them with Fusion-IO 1.x\n"
+    << " (-native, the default, is accepted and ignored). Sources: -m3dc1\n"
+    << " <c1_file> <ts> <factor> <shift>, -geqdsk <gfile>, -gpec <dir>.\n"
+    << " Several sources are summed before tracing; they must be of one\n"
+    << " file. The punctures (-pout 1) and q (-qout 1) go to fio_trace.bp\n"
+    << " (ADIOS2); plot them with plot_trace.py fio_trace.bp.\n"
     << std::endl;
 }
 
@@ -609,9 +610,10 @@ bool ParseCommandLine(int argc, char* argv[], Parameters& p,
                       std::vector<TraceSource>& sources)
 {
   const std::vector<std::string> options = {
-    "-gpec", "-geqdsk", "-m3dc1", "-dR",      "-dZ",   "-dR0",    "-dZ0",
-    "-R0",   "-Z0",     "-p",     "-t",       "-s",    "-a",      "-pout",
-    "-qout", "-phi0",   "-n",     "-reverse", "-tavg", "-timing", "-native"};
+    "-gpec", "-geqdsk", "-m3dc1",  "-dR",     "-dZ", "-dR0",
+    "-dZ0",  "-R0",     "-Z0",     "-p",      "-t",  "-s",
+    "-a",    "-pout",   "-qout",   "-phi0",   "-n",  "-reverse",
+    "-tavg", "-timing", "-native", "-wrapped"};
   std::vector<std::pair<std::string, std::vector<std::string>>> parsed;
   OpenSources opened;
   for (int i = 1; i < argc; ++i) {
@@ -629,8 +631,8 @@ bool ParseCommandLine(int argc, char* argv[], Parameters& p,
     }
   }
   // sources are created as they are parsed, so this goes first
-  p.native = std::ranges::any_of(
-    parsed, [](const auto& option) { return option.first == "-native"; });
+  p.wrapped = std::ranges::any_of(
+    parsed, [](const auto& option) { return option.first == "-wrapped"; });
   for (const auto& [opt, a] : parsed) {
     const auto one = [&]() {
       if (a.size() != 1) {
@@ -641,13 +643,13 @@ bool ParseCommandLine(int argc, char* argv[], Parameters& p,
     };
     if (opt == "-m3dc1") {
       sources.push_back(
-        CreateSource(pcms::fusion::Format::M3DC1, a, opened, p.native));
+        CreateSource(pcms::fusion::Format::M3DC1, a, opened, p.wrapped));
     } else if (opt == "-geqdsk") {
       sources.push_back(
-        CreateSource(pcms::fusion::Format::GEQDSK, a, opened, p.native));
+        CreateSource(pcms::fusion::Format::GEQDSK, a, opened, p.wrapped));
     } else if (opt == "-gpec") {
       sources.push_back(
-        CreateSource(pcms::fusion::Format::GPEC, a, opened, p.native));
+        CreateSource(pcms::fusion::Format::GPEC, a, opened, p.wrapped));
     } else if (opt == "-dR") {
       p.dR = std::atof(one().c_str());
     } else if (opt == "-dZ") {

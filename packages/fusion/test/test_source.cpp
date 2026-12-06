@@ -305,7 +305,9 @@ TEST_CASE("pcms::fusion::CreateSum of one term is CreateFunction")
   for (size_t i = 0; i < one.extent(0); ++i) {
     for (size_t c = 0; c < 3; ++c) {
       REQUIRE(sum(i, c) == one(i, c));
-      REQUIRE(doubled(i, c) == 2. * one(i, c));
+      // native sums scale the coefficients: equal up to round-off
+      REQUIRE_THAT(doubled(i, c), WithinRel(2. * one(i, c), 1e-14) ||
+                                    WithinAbs(2. * one(i, c), 1e-300));
     }
   }
 }

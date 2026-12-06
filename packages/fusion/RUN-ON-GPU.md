@@ -114,17 +114,18 @@ for n in 1000 10000 100000 1000000; do
     ./test/pcms_fusion_tests "[!benchmark]" --benchmark-samples 5 | grep -A1 native
 done
 
-# field-line tracer: wrapped (1.x through pcms::fusion) vs native, with timing
+# field-line tracer: wrapped (1.x through pcms::fusion, -wrapped) vs native
+# (the default), with timing
 D=$W/fusion-io-src/examples/data/m3dc1
+time ./fio_trace -m3dc1 $D/C1.h5 -dR 0.05 -p 20 -t 20 -s 200 -pout 0 -qout 0 -timing -wrapped
 time ./fio_trace -m3dc1 $D/C1.h5 -dR 0.05 -p 20 -t 20 -s 200 -pout 0 -qout 0 -timing
-time ./fio_trace -m3dc1 $D/C1.h5 -dR 0.05 -p 20 -t 20 -s 200 -pout 0 -qout 0 -timing -native
 
 # tracer benchmark: 1000 lines, all inside the mesh, 40 transits (16004 RK4
 # stages); wrapped and native
 B="-m3dc1 $D/C1.h5 -R0 1.5 -Z0 0 -dR 0.0004 -p 1000 -t 40 -s 100 -timing"
 mkdir -p wrapped native
-(cd wrapped && ../fio_trace $B)
-(cd native && ../fio_trace $B -native)
+(cd wrapped && ../fio_trace $B -wrapped)
+(cd native && ../fio_trace $B)
 ```
 
 With `-timing` the tracer prints, per rank, the number of point evaluations

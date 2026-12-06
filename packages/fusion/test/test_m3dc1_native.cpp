@@ -388,7 +388,8 @@ TEST_CASE("Native M3D-C1 sums match the sums of their terms")
   const std::shared_ptr<const pcms::fusion::Source> native = pcms::fusion::Open(
     pcms::fusion::Format::M3DC1, M3DC1File, pcms::fusion::Evaluation::Native);
   const std::shared_ptr<const pcms::fusion::Source> wrapped =
-    pcms::fusion::Open(pcms::fusion::Format::M3DC1, M3DC1File);
+    pcms::fusion::Open(pcms::fusion::Format::M3DC1, M3DC1File,
+                       pcms::fusion::Evaluation::FusionIO);
   const auto points = InsideElements(*oracle->DomainMesh(), 1000);
   // equilibrium (real fields) and n = 2 perturbations (complex fields) with
   // phases, linear scales and weights: fio_trace's
@@ -520,8 +521,13 @@ TEST_CASE("Native M3D-C1 sources refuse what they do not evaluate")
                            {.part = pcms::fusion::Part::Equilibrium,
                             .species = pcms::fusion::Species::MainIon}),
     ContainsSubstring("not evaluated natively"));
-  REQUIRE_THROWS_WITH(native->CreateFunction(Quantity::CurrentDensity),
-                      ContainsSubstring("not evaluated natively"));
+  REQUIRE_THROWS_WITH(
+    native->CreateFunction(Quantity::CurrentDensity),
+    ContainsSubstring("not evaluated natively; open the source with "
+                      "Evaluation::FusionIO"));
+  // as the wrapped source, quantities the source does not provide
+  REQUIRE_THROWS_WITH(native->CreateFunction(Quantity::Alpha),
+                      ContainsSubstring("is not a quantity of this source"));
   REQUIRE_THROWS_WITH(native->CreateFunction(Quantity::Density),
                       ContainsSubstring("needs the species option"));
   // the wrapped source's description
@@ -529,6 +535,27 @@ TEST_CASE("Native M3D-C1 sources refuse what they do not evaluate")
   REQUIRE_THAT(
     native->GetGeometry()->GetCoordinateSystem()->PeriodicAxes().front().length,
     WithinRel(2 * std::numbers::pi, 1e-14));
+}
+
+TEST_CASE("M3D-C1 sources are evaluated natively by default")
+{
+  // native scalars have Hessians, Fusion-IO 1.x's do not
+  const auto has_hessian = [](const pcms::fusion::Source& source) {
+    return source
+      .CreateFunction(Quantity::PoloidalFlux,
+                      {.part = pcms::fusion::Part::Equilibrium})
+      .GetSpace()
+      .Supports(DifferentialOperator::Hessian);
+  };
+  REQUIRE(
+    has_hessian(*pcms::fusion::Open(pcms::fusion::Format::M3DC1, M3DC1File)));
+  REQUIRE_FALSE(
+    has_hessian(*pcms::fusion::Open(pcms::fusion::Format::M3DC1, M3DC1File,
+                                    pcms::fusion::Evaluation::FusionIO)));
+  // other formats: Fusion-IO 1.x
+  REQUIRE_FALSE(has_hessian(*pcms::fusion::Open(
+    pcms::fusion::Format::GEQDSK,
+    std::string(PCMS_FUSION_TEST_DATA_DIR) + "/geqdsk/g158115.04701")));
 }
 
 TEST_CASE("M3D-C1 phi outside [0, period) wraps as in Fusion-IO 1.x")

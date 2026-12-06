@@ -6,7 +6,7 @@ namespace pcms::fusion
 {
 
 std::shared_ptr<Source> Open(Format /*format*/, const std::string& /*path*/,
-                             Evaluation /*evaluation*/)
+                             std::optional<Evaluation> /*evaluation*/)
 {
   throw pcms::pcms_error(
     "pcms::fusion::Open: Fusion-IO was built without Fusion-IO 1.x "

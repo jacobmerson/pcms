@@ -212,18 +212,23 @@ enum class Evaluation
   /// the magnetic field are evaluated at (R, phi, Z) points, as with
   /// FusionIO, in the same bases (see Source::CreateFunction: gradients in
   /// natural, Hessians in physical cylindrical components). CreateFunction
-  /// throws for the quantities and options it does not evaluate natively.
+  /// throws for the quantities and options it does not evaluate natively;
+  /// open the source with FusionIO for those.
   Native
 };
 
 /// Opens a file through Fusion-IO 1.x, e.g. an M3D-C1 C1.h5 (with its
 /// time-slice files next to it) or a geqdsk file. Only sources with
 /// cylindrical geometry are supported.
+/// @param evaluation how the source's functions are evaluated; by default
+///        Native for M3D-C1 sources that can be evaluated natively (a 2D
+///        mesh, and PCMS_FUSION_ENABLE_NATIVE), FusionIO otherwise
 /// @throws if `evaluation` is Native and the source cannot be evaluated
 ///         natively, or Fusion-IO was built without native evaluation
 ///         (PCMS_FUSION_ENABLE_NATIVE)
-std::shared_ptr<Source> Open(Format format, const std::string& path,
-                             Evaluation evaluation = Evaluation::FusionIO);
+std::shared_ptr<Source> Open(
+  Format format, const std::string& path,
+  std::optional<Evaluation> evaluation = std::nullopt);
 
 /// Opens a NIMROD dump for the fields named by NIMROD's single-character ids
 /// in `fields` (e.g. "bvn"). NIMROD's evaluator holds one dump per process,

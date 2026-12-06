@@ -37,8 +37,8 @@ const std::string M3DC1File =
 /// The equilibrium poloidal flux of C1.h5, through pcms::fusion and 1.x.
 struct Flux
 {
-  std::shared_ptr<pcms::fusion::Source> source =
-    pcms::fusion::Open(pcms::fusion::Format::M3DC1, M3DC1File);
+  std::shared_ptr<pcms::fusion::Source> source = pcms::fusion::Open(
+    pcms::fusion::Format::M3DC1, M3DC1File, pcms::fusion::Evaluation::FusionIO);
   pcms::Function<Real> psi = source->CreateFunction(
     pcms::fusion::Quantity::PoloidalFlux, {.timeslice = -1});
   pcms::fusion::detail::FusionIOSourcePtr source1x = Open1x();

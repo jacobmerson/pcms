@@ -28,6 +28,15 @@ the names in the last column and fails for one that was not built.
 Without `WRAPPED`, `Open` throws and `fio_trace` is not built; nothing else
 needs Fusion-IO 1.x.
 
+## Evaluation
+
+`Open` evaluates M3D-C1 sources natively (`Evaluation::Native`: Kokkos
+kernels on the file's mesh and coefficients, on the device) when it can (a 2D
+mesh, and `PCMS_FUSION_ENABLE_NATIVE`), and every other source with Fusion-IO
+1.x. Pass `Evaluation::FusionIO` to evaluate an M3D-C1 source with 1.x, e.g.
+for what native evaluation does not provide (its errors say so).
+`fio_trace` does the same; `-wrapped` selects 1.x.
+
 ## Value bases
 
 Points are (R, phi, Z) (`CylindricalRThetaZ`, phi starting at 0 over the

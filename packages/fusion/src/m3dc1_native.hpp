@@ -93,6 +93,10 @@ pcms::LO LocateInElementTriangles(
   const pcms::CandidateMap<2>& map, pcms::Real tolerance, bool warm,
   Kokkos::View<pcms::LO*, pcms::DeviceMemorySpace> elements);
 
+/// Whether `source` is an M3D-C1 source with a 2D mesh, which
+/// CreateM3DC1NativeSource evaluates.
+[[nodiscard]] bool EvaluatesNatively(const FusionIOSource& source);
+
 /// An M3D-C1 source whose functions are evaluated natively. GetGeometry()
 /// takes (R, phi, Z) points (CylindricalRThetaZ, as the Fusion-IO 1.x
 /// source's) and locates their (R, Z) projection in the M3DC1NativeMesh's
