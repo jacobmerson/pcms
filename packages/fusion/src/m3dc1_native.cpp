@@ -294,6 +294,8 @@ constexpr int NumSlots = 3;
 /// - fluid velocity (phi, V, chi): V_R = -dphi/dZ r + dchi/dR / r^2,
 ///   V_phi = V r, V_Z = dphi/dR r + dchi/dZ / r^2.
 /// Fields are evaluated at the point's phi minus the phase.
+/// Unlike 1.x, the fluid velocity adds its equilibrium and takes the phase,
+/// and the vector potential's log term is in every part but the perturbed.
 struct NativeQuantity
 {
   NativeKind kind = NativeKind::Scalar;
@@ -308,7 +310,8 @@ struct NativeQuantity
   Real factor = 1.;
   Real phase = 0.;
   bool toroidal = true;
-  /// the vector potential's B_T R_0 of the equilibrium (toroidal files)
+  /// the vector potential's B_T R_0 of the equilibrium (toroidal files,
+  /// all parts but the perturbed)
   Real log_term = 0.;
 };
 
@@ -681,8 +684,6 @@ void EvaluateNative(const NativeQuantity& q, int order, const Out& out,
             a[2] += v0[1] / r;
           }
         } else {
-          // the fluid velocity, whose equilibrium replaces the perturbation
-          // (see M3DC1NativeSource::Build)
           EvaluateField(q.fields[0], e, xi, eta, co, sn, phi, 1, v1, p1, pp1);
           a[0] = -q.linfac * v1[2] * r;
           a[2] = q.linfac * v1[1] * r;
@@ -691,6 +692,19 @@ void EvaluateNative(const NativeQuantity& q, int order, const Out& out,
           EvaluateField(q.fields[2], e, xi, eta, co, sn, phi, 1, v1, p1, pp1);
           a[0] += q.linfac * v1[1] / (r * r);
           a[2] += q.linfac * v1[2] / (r * r);
+          if (eqsub) {
+            EvaluateField(q.equilibria[0], e, xi, eta, co, sn, phi, 1, v0, p0,
+                          pp0);
+            a[0] -= v0[2] * r;
+            a[2] += v0[1] * r;
+            EvaluateField(q.equilibria[1], e, xi, eta, co, sn, phi, 0, v0, p0,
+                          pp0);
+            a[1] += v0[0] * r;
+            EvaluateField(q.equilibria[2], e, xi, eta, co, sn, phi, 1, v0, p0,
+                          pp0);
+            a[0] += v0[1] / (r * r);
+            a[2] += v0[2] / (r * r);
+          }
         }
         for (int c = 0; c < 3; ++c) {
           out(i, c) = a[c] * q.factor;
@@ -983,6 +997,7 @@ struct Definition
 /// The options of a field as m3dc1_fio_field::load resolves them.
 struct ResolvedOptions
 {
+  Part part = Part::Total;
   int time = 0;
   Real linfac = 1.;
   bool eqsub = false;
@@ -1157,13 +1172,7 @@ private:
       throw NotNative(quantity);
     }
     const Definition& d = *definition;
-    ResolvedOptions resolved = Resolve(options, d.equilibrium_only);
-    const bool fluid_velocity = d.kind == NativeKind::FluidVelocity;
-    if (fluid_velocity && resolved.eqsub) {
-      // m3dc1_fluid_velocity::eval assigns, rather than adds, the
-      // equilibrium's terms: with eqsub it is the equilibrium's velocity
-      resolved = {.time = -1};
-    }
+    const ResolvedOptions resolved = Resolve(options, d.equilibrium_only);
     NativeQuantity q;
     q.kind = d.kind;
     for (int k = 0; k < NumSlots; ++k) {
@@ -1181,11 +1190,11 @@ private:
     if (d.flux_norm) {
       std::tie(q.factor, q.offset) = FluxNorm(options);
     }
-    // m3dc1_fluid_velocity::eval ignores the phase
-    q.phase = fluid_velocity ? 0. : options.phase.value_or(0.);
+    q.phase = options.phase.value_or(0.);
     q.fprime = m3dc1_->ifprime != 0;
     q.toroidal = m3dc1_->itor == 1;
-    if (d.kind == NativeKind::VectorPotential && resolved.eqsub && q.toroidal) {
+    if (d.kind == NativeKind::VectorPotential &&
+        resolved.part != Part::Perturbed && q.toroidal) {
       q.log_term = m3dc1_->bzero * m3dc1_->rzero;
     }
     return q;
@@ -1418,12 +1427,12 @@ private:
     ResolvedOptions resolved;
     resolved.time = options.timeslice.value_or(0);
     resolved.linfac = options.linear_scale.value_or(1.);
-    const Part part =
+    resolved.part =
       equilibrium_only ? Part::Equilibrium : options.part.value_or(Part::Total);
-    if (part == Part::Equilibrium && s.eqsubtract == 1) {
+    if (resolved.part == Part::Equilibrium && s.eqsubtract == 1) {
       resolved.time = -1;
     }
-    resolved.eqsub = s.eqsubtract == 1 && part != Part::Perturbed;
+    resolved.eqsub = s.eqsubtract == 1 && resolved.part != Part::Perturbed;
     resolved.use_f = s.i3d == 1 || s.icomplex == 1;
     if (resolved.time == -1) {
       resolved.eqsub = false;

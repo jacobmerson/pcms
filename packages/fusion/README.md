@@ -41,6 +41,35 @@ vector potential), and `Quantities()` lists those whose stored fields the
 file has.
 `fio_trace` does the same; `-wrapped` selects 1.x.
 
+## Differences from Fusion-IO 1.x
+
+Sources opened with `Evaluation::FusionIO` return 1.x's values. Native
+M3D-C1 evaluation differs where 1.x appears wrong (notes for the M3D-C1 and
+Fusion-IO authors):
+
+- Fluid velocity: `m3dc1_fluid_velocity::eval` assigns the equilibrium's
+  terms instead of adding them, so with `eqsubtract` its total is the
+  equilibrium's velocity, and it ignores the phase. Native: linear scale
+  times the perturbation, evaluated at phi - phase, plus the equilibrium.
+- Vector potential: 1.x adds the vacuum toroidal term -F0 ln R
+  (`bzero * rzero * log(R)`) to A_Z of toroidal files only where it adds the
+  equilibrium, so not to the equilibrium part of an `eqsubtract` file nor to
+  files without `eqsubtract`. Native adds it to `Part::Total` and
+  `Part::Equilibrium` of toroidal files. Fixed in native; to be confirmed
+  with the M3D-C1 authors.
+
+Observed in 1.x's GPEC reader, not worked around:
+
+- `gpec_field_data::interpolate` computes `dz` from `z[nr-1]` instead of
+  `z[nz-1]`, and its bounds check allows `i == nr` (and `j == nz`);
+- it pairs the coefficients of R with the Z offset in the cell and vice
+  versa, so values between grid points are wrong unless the offsets are
+  equal;
+- `gpec_magnetic_field::eval` adds the perturbation to the output without
+  zeroing it for `Part::Perturbed` (pcms::fusion zeroes it first);
+- `read_field_data` never sets `is_populated`, so every field reads its
+  files again.
+
 ## Value bases
 
 Points are (R, phi, Z) (`CylindricalRThetaZ`, phi starting at 0 over the

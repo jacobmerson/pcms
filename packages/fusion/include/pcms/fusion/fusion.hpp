@@ -244,9 +244,11 @@ enum class Evaluation
   /// quantities (values) of 1.x's M3D-C1 reader are evaluated at
   /// (R, phi, Z) points, as with FusionIO, in the same bases (see
   /// Source::CreateFunction: gradients in natural, Hessians in physical
-  /// cylindrical components). Quantities() lists those whose stored fields
-  /// the file has. CreateFunction throws for the quantities and options it
-  /// does not evaluate natively; open the source with FusionIO for those.
+  /// cylindrical components). The fluid velocity and vector potential
+  /// differ from 1.x's where 1.x appears wrong (see the package's README).
+  /// Quantities() lists those whose stored fields the file has.
+  /// CreateFunction throws for the quantities and options it does not
+  /// evaluate natively; open the source with FusionIO for those.
   Native
 };
 

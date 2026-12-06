@@ -384,11 +384,13 @@ TEST_CASE("Native M3D-C1 vectors match Fusion-IO 1.x")
   using pcms::fusion::Part;
   auto oracle = pcms::fusion::detail::OpenFusionIOSource(
     pcms::fusion::Format::M3DC1, M3DC1File);
+  const auto& m3dc1 = dynamic_cast<const m3dc1_source&>(oracle->Get());
   const auto native = pcms::fusion::Open(pcms::fusion::Format::M3DC1, M3DC1File,
                                          pcms::fusion::Evaluation::Native);
   const auto points = InsideElements(*oracle->DomainMesh(), NumPoints);
   // the equilibrium, the n = 2 perturbation of time slices 0 and 1 (scaled,
-  // shifted), and the total
+  // shifted), and the total; where native evaluation fixes 1.x (see the
+  // README), 1.x's values corrected
   const pcms::fusion::Options cases[] = {
     {.part = Part::Equilibrium},
     {.timeslice = 0, .part = Part::Perturbed},
@@ -409,12 +411,74 @@ TEST_CASE("Native M3D-C1 vectors match Fusion-IO 1.x")
               pcms::values::Vector);
       REQUIRE_FALSE(
         function.GetSpace().Supports(DifferentialOperator::Gradient));
+      const bool velocity = quantity == Quantity::FluidVelocity;
+      if (velocity && !options.part) {
+        // 1.x's total velocity is its equilibrium's
+        continue;
+      }
       const auto field =
         oracle->GetField(quantity, FusionIOOptions(oracle->Get(), options));
-      RequireClose(EvaluateAt(function, points.rpz),
-                   FusionIOValues<3>(*field, points), 1e-10);
+      // 1.x evaluates the velocity's perturbation without the phase
+      auto at = points;
+      for (size_t i = 0; velocity && i < at.elements.size(); ++i) {
+        at.rpz[3 * i + 1] -= options.phase.value_or(0.);
+      }
+      auto expected = FusionIOValues<3>(*field, at);
+      if (quantity == Quantity::VectorPotential &&
+          options.part == Part::Equilibrium) {
+        // 1.x adds -F0 ln R to A_Z only where it adds the equilibrium
+        for (size_t i = 0; i < expected.size(); ++i) {
+          expected[i][2] -= m3dc1.bzero * m3dc1.rzero *
+                            std::log(points.rpz[3 * i]) * m3dc1.B0 * m3dc1.L0;
+        }
+      }
+      RequireClose(EvaluateAt(function, points.rpz), expected, 1e-10);
     }
   }
+}
+
+TEST_CASE("Native M3D-C1 total fluid velocity adds its parts")
+{
+  using pcms::fusion::Part;
+  using pcms::fusion::test::EvaluateTermsAt;
+  using pcms::fusion::test::MaxColumnRelativeDifference;
+  auto oracle = pcms::fusion::detail::OpenFusionIOSource(
+    pcms::fusion::Format::M3DC1, M3DC1File);
+  const std::shared_ptr<const pcms::fusion::Source> native = pcms::fusion::Open(
+    pcms::fusion::Format::M3DC1, M3DC1File, pcms::fusion::Evaluation::Native);
+  // phi in [0.7, 2 pi), so that phi - 0.7 needs no wrapping (1.x's period
+  // is single precision)
+  auto points = InsideElements(*oracle->DomainMesh(), 1000);
+  for (size_t i = 0; i < points.elements.size(); ++i) {
+    Real& phi = points.rpz[3 * i + 1];
+    phi = 0.7 + phi * (1. - 0.7 / (2. * std::numbers::pi));
+  }
+  const auto v = Quantity::FluidVelocity;
+  const pcms::fusion::Options total{
+    .timeslice = 1, .linear_scale = 100., .phase = 0.7};
+  auto perturbed = total;
+  perturbed.part = Part::Perturbed;
+  REQUIRE(MaxColumnRelativeDifference(
+            EvaluateAt(native->CreateFunction(v, total), points.rpz),
+            EvaluateTermsAt(
+              v, {{native, {.part = Part::Equilibrium}}, {native, perturbed}},
+              points.rpz)) < 1e-12);
+  // the perturbation at phi is the unshifted one at phi - phase
+  auto shifted = points;
+  for (size_t i = 0; i < shifted.elements.size(); ++i) {
+    shifted.rpz[3 * i + 1] -= 0.7;
+  }
+  auto unshifted = perturbed;
+  unshifted.phase.reset();
+  REQUIRE(MaxColumnRelativeDifference(
+            EvaluateAt(native->CreateFunction(v, perturbed), points.rpz),
+            EvaluateAt(native->CreateFunction(v, unshifted), shifted.rpz)) <
+          1e-12);
+  // and differs from the unshifted one at phi
+  REQUIRE(MaxColumnRelativeDifference(
+            EvaluateAt(native->CreateFunction(v, perturbed), points.rpz),
+            EvaluateAt(native->CreateFunction(v, unshifted), points.rpz)) >
+          1e-3);
 }
 
 TEST_CASE("Native M3D-C1 main ion pressure matches Fusion-IO 1.x")
@@ -533,6 +597,10 @@ TEST_CASE("Native M3D-C1 sums match the sums of their terms")
         EvaluateAt(pcms::fusion::CreateSum(quantity, terms), points.rpz);
       REQUIRE(MaxColumnRelativeDifference(
                 values, EvaluateTermsAt(quantity, terms, points.rpz)) < 1e-12);
+      if (quantity == Quantity::FluidVelocity) {
+        // native evaluation fixes 1.x's
+        continue;
+      }
       REQUIRE(MaxColumnRelativeDifference(
                 values,
                 EvaluateAt(pcms::fusion::CreateSum(quantity, terms_of(wrapped)),
