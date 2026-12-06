@@ -2,13 +2,13 @@
 
 # Components: Wrapped, Native and Nimrod, as built (the options
 # PCMS_FUSION_ENABLE_WRAPPED, ...). Requiring one that was not built fails.
-set(fusionio2_Wrapped_FOUND @PCMS_FUSION_ENABLE_WRAPPED@)
-set(fusionio2_Native_FOUND @PCMS_FUSION_ENABLE_NATIVE@)
-set(fusionio2_Nimrod_FOUND @PCMS_FUSION_ENABLE_NIMROD@)
+set(pcms_fusion_Wrapped_FOUND @PCMS_FUSION_ENABLE_WRAPPED@)
+set(pcms_fusion_Native_FOUND @PCMS_FUSION_ENABLE_NATIVE@)
+set(pcms_fusion_Nimrod_FOUND @PCMS_FUSION_ENABLE_NIMROD@)
 
 include(CMakeFindDependencyMacro)
 find_dependency(pcms CONFIG)
-if(fusionio2_Wrapped_FOUND)
+if(pcms_fusion_Wrapped_FOUND)
   # Fusion-IO 1.x (CMake package fusionio) reads the files; prefer the one this
   # package was built with.
   find_dependency(fusionio CONFIG HINTS "@fusionio_DIR@")
