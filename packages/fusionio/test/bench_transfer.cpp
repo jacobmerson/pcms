@@ -5,7 +5,11 @@
 //   OMP_NUM_THREADS=1 fusionio_tests "[!benchmark]" --benchmark-samples 10
 // (Fusion-IO 1.x is not thread safe; the native rows use the threads). Every
 // point keeps its own search hint across samples, so the times are for warm
-// hints, as in a repeated transfer.
+// hints, as in a repeated transfer. FUSIONIO_BENCH_POINTS sets the number of
+// grid points (default 99856), FUSIONIO_BENCH_NATIVE_ONLY=1 skips the
+// Fusion-IO 1.x and wrapped rows (for batch-size sweeps on a GPU). The points
+// are copied to the device before the timed regions, and every benchmark
+// fences, so the times are of completed device work.
 
 #include <catch2/benchmark/catch_benchmark.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -19,6 +23,9 @@
 #include <pcms/utility/coordinate_systems/cylindrical.hpp>
 #include "fusion_io_source.hpp"
 #include "test_utils.hpp"
+#include <cmath>
+#include <cstdlib>
+#include <algorithm>
 #include <limits>
 #include <memory>
 #include <string>
@@ -33,14 +40,29 @@ namespace
 const std::string M3DC1File =
   std::string(FUSIONIO_TEST_DATA_DIR) + "/m3dc1/C1.h5";
 
-// A rectangle of the (R, Z) plane inside the example M3D-C1 domain, with
-// Divisions + 1 points per side (99856 points).
+// A rectangle of the (R, Z) plane inside the example M3D-C1 domain.
 constexpr Real R0 = 1.5, R1 = 1.9, Z0 = -0.3, Z1 = 0.3;
-constexpr int Divisions = 315;
+
+/// Cells per side of the grid: about FUSIONIO_BENCH_POINTS points (default
+/// 316 x 316 = 99856).
+int GridDivisions()
+{
+  const char* points = std::getenv("FUSIONIO_BENCH_POINTS");
+  const double n = points != nullptr ? std::stod(points) : 99856.;
+  return std::max(1, static_cast<int>(std::lround(std::sqrt(n))) - 1);
+}
+
+/// Whether to skip the Fusion-IO 1.x and wrapped rows.
+bool NativeOnly()
+{
+  const char* native_only = std::getenv("FUSIONIO_BENCH_NATIVE_ONLY");
+  return native_only != nullptr && std::string(native_only) == "1";
+}
 
 /// The grid points at phi = 0, (R, phi, Z) row-major.
 std::vector<Real> GridPoints()
 {
+  const int Divisions = GridDivisions();
   std::vector<Real> points;
   for (int j = 0; j <= Divisions; ++j) {
     for (int i = 0; i <= Divisions; ++i) {
@@ -99,17 +121,22 @@ void BenchmarkFio(
                                      std::numeric_limits<Real>::quiet_NaN()};
   BENCHMARK(name + ": " + label + " bind (ERROR)")
   {
-    return geometry->Bind(coords.coordinate_view);
+    auto bound = geometry->Bind(coords.coordinate_view);
+    Kokkos::fence();
+    return bound;
   };
   BENCHMARK(name + ": " + label + " bind (FILL)")
   {
-    return geometry->Bind(coords.coordinate_view, fill);
+    auto bound = geometry->Bind(coords.coordinate_view, fill);
+    Kokkos::fence();
+    return bound;
   };
   pcms::QueryPoints query(geometry, fill);
   query.Locate(coords.coordinate_view);
   BENCHMARK(name + ": " + label + " locate (FILL, QueryPoints)")
   {
     query.Locate(coords.coordinate_view);
+    Kokkos::fence();
     return query.Bound()->NumPoints();
   };
   auto out = query.CreateOutput(function);
@@ -117,7 +144,7 @@ void BenchmarkFio(
   {
     query.Evaluate(function, out);
     Kokkos::fence();
-    return out.GetValues().data_handle()[0];
+    return out.extent(0);
   };
 }
 
@@ -127,14 +154,18 @@ TEST_CASE("Transfer benchmarks: M3D-C1 poloidal flux and magnetic field",
           "[!benchmark]")
 {
   const auto points = GridPoints();
-  BenchmarkFusionIO("psi", FIO_POLOIDAL_FLUX, points);
-  BenchmarkFio("psi", fusionio::Quantity::PoloidalFlux, points);
+  if (!NativeOnly()) {
+    BenchmarkFusionIO("psi", FIO_POLOIDAL_FLUX, points);
+    BenchmarkFio("psi", fusionio::Quantity::PoloidalFlux, points);
+  }
 #ifdef FUSIONIO_ENABLE_NATIVE
   BenchmarkFio("psi", fusionio::Quantity::PoloidalFlux, points,
                fusionio::Evaluation::Native);
 #endif
-  BenchmarkFusionIO("B", FIO_MAGNETIC_FIELD, points);
-  BenchmarkFio("B", fusionio::Quantity::MagneticField, points);
+  if (!NativeOnly()) {
+    BenchmarkFusionIO("B", FIO_MAGNETIC_FIELD, points);
+    BenchmarkFio("B", fusionio::Quantity::MagneticField, points);
+  }
 #ifdef FUSIONIO_ENABLE_NATIVE
   BenchmarkFio("B", fusionio::Quantity::MagneticField, points,
                fusionio::Evaluation::Native);
@@ -146,6 +177,10 @@ TEST_CASE("Transfer benchmarks: M3D-C1 poloidal flux onto a P1 grid",
 {
   // The rectangle as a uniform grid of Divisions x Divisions cells; its
   // vertices are the grid points.
+  if (NativeOnly()) {
+    SKIP("the source is wrapped");
+  }
+  const int Divisions = GridDivisions();
   pcms::UniformGrid<2> grid;
   grid.bot_left = {R0, Z0};
   grid.edge_length = {R1 - R0, Z1 - Z0};
@@ -167,7 +202,9 @@ TEST_CASE("Transfer benchmarks: M3D-C1 poloidal flux onto a P1 grid",
           (Divisions + 1) * (Divisions + 1));
   BENCHMARK("psi: Interpolator construction (FILL)")
   {
-    return pcms::CreateInterpolator<Real>(on_grid, target, fill);
+    auto interpolator = pcms::CreateInterpolator<Real>(on_grid, target, fill);
+    Kokkos::fence();
+    return interpolator;
   };
   const auto interpolator =
     pcms::CreateInterpolator<Real>(on_grid, target, fill);
@@ -185,6 +222,13 @@ TEST_CASE("Transfer benchmarks: fixed cost of one M3D-C1 point", "[!benchmark]")
   // One point per call, as in a tracer following a single field line: the
   // per-call cost of each step.
   const std::vector<Real> point = {1.75, 0.0, 0.05};
+#ifdef FUSIONIO_ENABLE_NATIVE
+  BenchmarkFio("1 point, B", fusionio::Quantity::MagneticField, point,
+               fusionio::Evaluation::Native);
+#endif
+  if (NativeOnly()) {
+    return;
+  }
   BenchmarkFusionIO("1 point, B", FIO_MAGNETIC_FIELD, point);
   BenchmarkFio("1 point, B", fusionio::Quantity::MagneticField, point);
   const auto source = fusionio::Open(fusionio::Format::M3DC1, M3DC1File);
