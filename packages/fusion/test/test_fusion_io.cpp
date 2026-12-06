@@ -68,13 +68,15 @@ TEST_CASE("Fusion-IO geqdsk poloidal flux matches the grid values")
   // Fusion-IO's interpolant reproduces the grid values (read here by PCMS's
   // own reader) at the grid nodes, and phi must not matter.
   const pcms::EQDSKData eqdsk(GeqdskFile);
+  const auto flux =
+    Kokkos::create_mirror_view_and_copy(HostMemorySpace(), eqdsk.PSIZR);
   std::vector<Real> points;
   std::vector<Real> expected;
   for (int i : {eqdsk.GetNW() / 3, eqdsk.GetNW() / 2}) {
     for (int j : {eqdsk.GetNH() / 3, eqdsk.GetNH() / 2}) {
       for (Real phi : {0.0, 1.3}) {
         points.insert(points.end(), {eqdsk.GetR(i), phi, eqdsk.GetZ(j)});
-        expected.push_back(TwoPi * eqdsk.GetPsi(i, j));
+        expected.push_back(TwoPi * flux(eqdsk.GetPsiIndex(i, j)));
       }
     }
   }
