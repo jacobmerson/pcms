@@ -61,9 +61,11 @@ MPICH_CXX=g++ cmake --build $W/build-fio1 -j 8 && cmake --install $W/build-fio1
 FIO1=$W/fio1
 ```
 
-`find_package(fusionio)` then reads `$FIO1/lib/cmake/fusionio-config.cmake`
-(or `lib64`). If it fails to find HDF5, add HDF5's prefix to
-`CMAKE_PREFIX_PATH` and `PKG_CONFIG_PATH` (SCOREC's recipe patches this).
+Pass the prefix as `fusionio_ROOT=$FIO1`; `find_package(fusionio)` then reads
+`$FIO1/lib64/cmake/fusionio/fusionio-config.cmake` (or `lib/`), and that file
+finds HDF5 through pkg-config. If HDF5 is not found, add HDF5's prefix to
+`CMAKE_PREFIX_PATH` and its `lib/pkgconfig` to `PKG_CONFIG_PATH` (SCOREC's
+recipe patches this).
 
 ## 4. This package (native on)
 
@@ -72,14 +74,14 @@ Standalone, against the PCMS installed in step 2:
 ```sh
 cmake -S <pcms>/packages/fusion -B $W/build-fio2 -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CXX_COMPILER=$(which mpicxx) \
-  -Dpcms_ROOT=$W/pcms -Dfusionio_DIR=$FIO1/lib/cmake \
+  -Dpcms_ROOT=$W/pcms -Dfusionio_ROOT=$FIO1 \
   -DPCMS_FUSION_ENABLE_NATIVE=ON -DPCMS_FUSION_ENABLE_NIMROD=OFF \
   -DPCMS_FUSION_TEST_DATA_DIR=$W/fusion-io-src/examples/data
 cmake --build $W/build-fio2 -j 8
 ```
 
 Or in the PCMS build of step 2 (build Fusion-IO 1.x first): add
-`-DPCMS_ENABLE_FUSION=ON -Dfusionio_DIR=$FIO1/lib/cmake
+`-DPCMS_ENABLE_FUSION=ON -Dfusionio_ROOT=$FIO1
 -DPCMS_FUSION_TEST_DATA_DIR=$W/fusion-io-src/examples/data` to its configure;
 the package's binaries are then in `$W/build-pcms/packages/fusion` (the tests
 in its `test/`), and `cmake --install` installs it next to PCMS.

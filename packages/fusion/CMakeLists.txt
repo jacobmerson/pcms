@@ -19,10 +19,12 @@ endif()
 #   NIMROD   NIMROD dumps through nimeval. Needs NIMROD's nimeval library.
 option(PCMS_FUSION_ENABLE_WRAPPED "Read and evaluate files with Fusion-IO 1.x" ON)
 if(PCMS_FUSION_ENABLE_WRAPPED)
-  find_package(fusionio CONFIG QUIET)
+  find_package(fusionio CONFIG)
   if(NOT fusionio_FOUND)
     message(FATAL_ERROR "PCMS_FUSION_ENABLE_WRAPPED needs Fusion-IO 1.x (the "
-                        "CMake package fusionio; set fusionio_DIR)")
+                        "CMake package fusionio): set fusionio_ROOT to its "
+                        "install prefix or fusionio_DIR to the directory "
+                        "holding fusionio-config.cmake")
   endif()
   message(STATUS "Found Fusion-IO 1.x: ${fusionio_DIR}")
 endif()
