@@ -2,9 +2,10 @@
 // 1.x's trace tool (trace/main.cpp, trace/trace_integrator.cpp, Copyright (c)
 // 2024 Nathaniel Ferraro, MIT License) to the batched pcms::fusion API.
 //
-// The command line, output files (out<n>, q.out, gplot, gplotpsi, gplot3D)
-// and the fixed-step RK4 integration in phi are those of trace. What changes
-// is the order of work: trace integrates one field line at a time with one
+// The command line, q.out, the gnuplot scripts and the fixed-step RK4
+// integration in phi are those of trace; the punctures of all surfaces go to
+// one file, punctures.out, instead of one out<n> per surface. What changes is
+// the order of work: trace integrates one field line at a time with one
 // Fusion-IO call per point, while this integrates all of a rank's field lines
 // together, with one batched evaluation per RK4 stage, and keeps them on the
 // device. All lines start at the same phi and take the same steps, so they
@@ -27,6 +28,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -311,14 +313,18 @@ public:
     }
   }
 
-  /// A field line: its seed point and the results of the integration.
+  /// A field line: its surface, seed point and q.
   struct Line
   {
+    int surface;
     Real R, Z;
     int toroidal_transits = 0;
     Real q = 0;
-    std::vector<std::array<Real, 5>> punctures;
   };
+
+  /// The punctures, rows of six: surface, plane angle (degrees),
+  /// R, Z, theta about the axis (degrees) and normalized flux.
+  std::vector<Real> punctures;
 
   /// Integrates `lines` from phi0; lines that leave the domain are dropped.
   void Integrate(std::vector<Line>& lines, Real phi0)
@@ -455,9 +461,8 @@ private:
     });
   }
 
-  // Appends the lines' crossings of plane pl in the last step to their
-  // punctures, with theta about the axis and the normalized flux (evaluated
-  // at trace's first plane).
+  // Appends the lines' crossings of plane pl in the last step to the
+  // punctures, with the normalized flux at trace's first plane.
   void Puncture(Real pl, std::vector<Line>& lines)
   {
     if (psi_norm_points_) {
@@ -484,9 +489,10 @@ private:
       }
       const Real R = crossing(m, 0), Z = crossing(m, 2);
       const Real theta = std::atan2(Z - Z0, R - R0) * 180. / Pi;
-      lines[batch(m)].punctures.push_back(
-        {pl * 180. / Pi, R, Z, theta,
-         psi_norm_points_ && !std::isnan(psi(m, 0)) ? psi(m, 0) : 0.});
+      punctures.insert(
+        punctures.end(),
+        {static_cast<Real>(lines[batch(m)].surface), pl * 180. / Pi, R, Z,
+         theta, psi_norm_points_ && !std::isnan(psi(m, 0)) ? psi(m, 0) : 0.});
     }
   }
 
@@ -678,29 +684,63 @@ bool ParseCommandLine(int argc, char* argv[], Parameters& p,
 
 void WriteGnuplotScripts(const Parameters& p)
 {
-  std::ofstream plot("gplot");
-  plot << "set size ratio -1\nset xlabel 'R'\nset ylabel 'Z'\n"
-       << "set pointsize 0.1\nset mapping cartesian\nplot ";
-  for (int j = 0; j < p.surfaces; ++j) {
-    plot << (j > 0 ? ",\\\n" : "") << "'out" << j << "' using 2:3 title ''";
+  std::ofstream("gplot")
+    << "set size ratio -1\nset xlabel 'R'\nset ylabel 'Z'\n"
+    << "set pointsize 0.1\nset mapping cartesian\n"
+    << "plot 'punctures.out' using 3:4:1 lc variable title ''" << std::endl;
+  std::ofstream("gplotpsi")
+    << "set size ratio 1\nset xlabel 'theta'\nset ylabel 'psi'\n"
+    << "set pointsize 0.1\nset mapping cartesian\n"
+    << "plot [-180:180] 'punctures.out' using 5:6:1 lc variable title ''"
+    << std::endl;
+  std::ofstream("gplot3D")
+    << "set size ratio 1\nset xlabel 'X'\nset ylabel 'Y'\n"
+    << "set zlabel 'Z'\nset pointsize 0.1\nset mapping cylindrical\n"
+    << "set angles degrees\nsplot 'punctures.out' u 2:4:3:1"
+    << (p.nplanes > 12 ? " w lines" : "") << " lc variable title ''"
+    << std::endl;
+}
+
+/// Writes the punctures of all ranks, gathered on rank 0, to punctures.out:
+/// one row per puncture, grouped by surface (a blank line between surfaces)
+/// and in integration order within one.
+void WritePunctures(const std::vector<Real>& local, int rank, int size)
+{
+  constexpr int Columns = 6;
+  const int count = static_cast<int>(local.size());
+  std::vector<int> counts(size), offsets(size);
+  MPI_Gather(&count, 1, MPI_INT, counts.data(), 1, MPI_INT, 0, MPI_COMM_WORLD);
+  for (int r = 1; r < size; ++r) {
+    offsets[r] = offsets[r - 1] + counts[r - 1];
   }
-  plot << std::endl;
-  std::ofstream psi("gplotpsi");
-  psi << "set size ratio 1\nset xlabel 'theta'\nset ylabel 'psi'\n"
-      << "set pointsize 0.1\nset mapping cartesian\nplot [-180:180] ";
-  for (int j = 0; j < p.surfaces; ++j) {
-    psi << (j > 0 ? ",\\\n" : "") << "'out" << j << "' using 4:5 title ''";
+  std::vector<Real> all(rank == 0 ? offsets[size - 1] + counts[size - 1] : 0);
+  MPI_Gatherv(local.data(), count, MPI_DOUBLE, all.data(), counts.data(),
+              offsets.data(), MPI_DOUBLE, 0, MPI_COMM_WORLD);
+  if (rank != 0) {
+    return;
   }
-  psi << std::endl;
-  std::ofstream plot3d("gplot3D");
-  plot3d << "set size ratio 1\nset xlabel 'X'\nset ylabel 'Y'\n"
-         << "set zlabel 'Z'\nset pointsize 0.1\nset mapping cylindrical\n"
-         << "set angles degrees\nsplot ";
-  for (int j = 0; j < p.surfaces; ++j) {
-    plot3d << (j > 0 ? ",\\\n" : "") << "'out" << j << "' u 1:3:2"
-           << (p.nplanes > 12 ? " w lines" : "") << " title ''";
+  std::vector<size_t> rows(all.size() / Columns);
+  std::iota(rows.begin(), rows.end(), size_t{0});
+  std::ranges::stable_sort(rows, [&](size_t a, size_t b) {
+    return all[Columns * a] < all[Columns * b];
+  });
+  std::string text;
+  text.reserve(rows.size() * (Columns * 20 + 1) + 1);
+  char buffer[32];
+  for (size_t i = 0; i < rows.size(); ++i) {
+    const Real* row = &all[Columns * rows[i]];
+    if (i > 0 && row[0] != all[Columns * rows[i - 1]]) {
+      text += '\n';
+    }
+    std::snprintf(buffer, sizeof(buffer), "%d", static_cast<int>(row[0]));
+    text += buffer;
+    for (int c = 1; c < Columns; ++c) {
+      std::snprintf(buffer, sizeof(buffer), " %.12e", row[c]);
+      text += buffer;
+    }
+    text += '\n';
   }
-  plot3d << std::endl;
+  std::ofstream("punctures.out") << text;
 }
 
 int Run(int argc, char* argv[], int rank, int size)
@@ -749,7 +789,7 @@ int Run(int argc, char* argv[], int rank, int size)
   }
   std::vector<FieldLines::Line> lines;
   for (const int s : mine) {
-    lines.push_back({p.R0 + p.dR0 + p.dR * s, p.Z0 + p.dZ0 + p.dZ * s});
+    lines.push_back({s, p.R0 + p.dR0 + p.dR * s, p.Z0 + p.dZ0 + p.dZ * s});
   }
   // the sources' fields are static, so they are summed once, before tracing
   std::vector<pcms::fusion::SumTerm> terms;
@@ -781,16 +821,15 @@ int Run(int argc, char* argv[], int rank, int size)
               << " s download" << std::endl;
   }
 
-  for (size_t j = 0; j < lines.size(); ++j) {
-    if (p.pout) {
-      std::ofstream out("out" + std::to_string(mine[j]));
-      for (const auto& row : lines[j].punctures) {
-        for (const Real v : row) {
-          out << std::setiosflags(std::ios::scientific) << std::setw(20)
-              << std::setprecision(12) << v;
-        }
-        out << '\n';
-      }
+  if (p.pout) {
+    const auto write_start = std::chrono::steady_clock::now();
+    WritePunctures(tracer.punctures, rank, size);
+    if (p.timing && rank == 0) {
+      std::cerr << "rank 0: "
+                << std::chrono::duration<double>(
+                     std::chrono::steady_clock::now() - write_start)
+                     .count()
+                << " s writing punctures.out" << std::endl;
     }
   }
 

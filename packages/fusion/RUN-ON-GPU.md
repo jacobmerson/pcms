@@ -144,7 +144,7 @@ Each phase is fenced, so it does not absorb the device work of the one
 before. The lines stay on the device: within the step loop the host reads
 only the number of active lines, once per toroidal transit. The three runs
 must report the same number of point evaluations and lose the same lines;
-their `out<n>` and `q.out` agree to the evaluators' round-off amplified by
+their `punctures.out` and `q.out` agree to the evaluators' round-off amplified by
 the tracing (up to about 1e-4 relative after 40 transits). Use seeds
 inside the mesh to time it: with the example's `-dR 0.05 -p 1000` only
 about 23 of the 1000 seeds are inside (the mesh ends at R = 2.94); the
