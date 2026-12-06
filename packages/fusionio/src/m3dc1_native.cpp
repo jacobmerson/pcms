@@ -234,7 +234,30 @@ struct NativeQuantity
   bool toroidal = true;
 };
 
-using NativeFieldData = ExternalFieldData<NativeQuantity>;
+/// A native quantity as field data; PCMS holds no values.
+class NativeQuantityData final : public FieldData<Real>
+{
+public:
+  NativeQuantityData(NativeQuantity quantity, ValueBasis basis)
+    : quantity(std::move(quantity)), basis_(std::move(basis))
+  {
+  }
+
+  [[nodiscard]] FieldValueType GetValueType() const override
+  {
+    return ValueTypeOf(basis_);
+  }
+
+  [[nodiscard]] const ValueBasis& GetValueBasis() const override
+  {
+    return basis_;
+  }
+
+  NativeQuantity quantity;
+
+private:
+  ValueBasis basis_;
+};
 
 /// M3DC1Binding::Locate's kernels. They are free functions because nvcc
 /// does not take an extended lambda in a private member function.
@@ -679,7 +702,7 @@ protected:
   void EvaluateImpl(const Field<Real>& field,
                     ValueView<Real, DeviceMemorySpace> values) const override
   {
-    const auto* data = dynamic_cast<const NativeFieldData*>(&field.GetData());
+    const auto* data = dynamic_cast<const NativeQuantityData*>(&field.GetData());
     if (data == nullptr) {
       throw pcms_error("M3DC1NativeEvaluator: the field is not a native "
                        "M3D-C1 quantity");
@@ -701,22 +724,67 @@ private:
   M3DC1NativeMesh::Frames frames_;
 };
 
-/// A space of native quantities with `num_components` components on an
-/// M3DC1Geometry: scalars with Gradient and Hessian, the magnetic field with
-/// Value only.
-std::shared_ptr<const FunctionSpace> CreateNativeSpace(
-  std::shared_ptr<const M3DC1Geometry> geometry, const M3DC1NativeMesh& mesh,
-  int num_components, std::set<DifferentialOperator> supported)
+/// The native quantities with `num_components` components on an
+/// M3DC1Geometry: scalars (with Gradient and Hessian), or the magnetic field
+/// (Value only).
+class M3DC1NativeSpace final : public FunctionSpace
 {
-  return CreateExternalSpace<M3DC1Binding, NativeQuantity>(
-    "M3DC1Geometry", std::move(geometry), num_components, std::move(supported),
-    [frames = mesh.GetFrames()](std::shared_ptr<const M3DC1Binding> bound,
-                                DifferentialOperator op,
-                                std::shared_ptr<const FieldLayout> layout) {
-      return std::make_unique<M3DC1NativeEvaluator>(std::move(bound), op,
-                                                    std::move(layout), frames);
-    });
-}
+public:
+  M3DC1NativeSpace(std::shared_ptr<const M3DC1Geometry> geometry,
+                   M3DC1NativeMesh::Frames frames, int num_components)
+    : FunctionSpace(CreateEmptyLayout(geometry->GetCoordinateSystem(),
+                                      num_components),
+                    nullptr, geometry),
+      frames_(std::move(frames))
+  {
+  }
+
+  [[nodiscard]] bool Supports(DifferentialOperator op) const noexcept override
+  {
+    return op == DifferentialOperator::Value ||
+           (GetLayout()->GetNumComponents() == 1 &&
+            (op == DifferentialOperator::Gradient ||
+             op == DifferentialOperator::Hessian));
+  }
+
+protected:
+  [[nodiscard]] FieldDataVariant CreateFieldData(
+    Type /*storage_type*/, ValueBasis /*basis*/) const override
+  {
+    throw pcms_error("M3DC1NativeSpace: a value type does not name a "
+                     "quantity; use Source::CreateFunction(quantity)");
+  }
+
+  void ValidateFieldData(const FieldDataVariant& data) const override
+  {
+    if (dynamic_cast<const NativeQuantityData*>(RealFieldData(data)) ==
+        nullptr) {
+      throw pcms_error(
+        "M3DC1NativeSpace: the field data is not a native M3D-C1 quantity");
+    }
+    FunctionSpace::ValidateFieldData(data);
+  }
+
+private:
+  PointEvaluatorVariant CreatePointEvaluatorImpl(
+    Type value_type, std::shared_ptr<const BoundPoints> bound,
+    DifferentialOperator op) const override
+  {
+    if (value_type != Type::Real) {
+      throw pcms_error("M3DC1NativeSpace: only Real fields are evaluated");
+    }
+    auto binding = std::dynamic_pointer_cast<const M3DC1Binding>(bound);
+    if (binding == nullptr) {
+      throw pcms_error("M3DC1NativeSpace: the points were not bound on a "
+                       "native M3D-C1 geometry");
+    }
+    return std::unique_ptr<PointEvaluator<Real>>(
+      std::make_unique<M3DC1NativeEvaluator>(std::move(binding), op,
+                                             GetLayout(), frames_));
+  }
+
+  M3DC1NativeMesh::Frames frames_;
+};
 
 /// Whether two M3D-C1 meshes have the same elements.
 bool SameElements(const m3dc1_mesh& a, const m3dc1_mesh& b)
@@ -905,10 +973,10 @@ public:
     // the wrapped source's system: its period is 1.x's FIO_PERIOD
     geometry_ = std::make_shared<M3DC1Geometry>(
       mesh_, wrapped_->GetGeometry()->GetCoordinateSystem());
-    scalars_ = CreateNativeSpace(
-      geometry_, *mesh_, 1,
-      {DifferentialOperator::Gradient, DifferentialOperator::Hessian});
-    vectors_ = CreateNativeSpace(geometry_, *mesh_, 3, {});
+    scalars_ =
+      std::make_shared<M3DC1NativeSpace>(geometry_, mesh_->GetFrames(), 1);
+    vectors_ =
+      std::make_shared<M3DC1NativeSpace>(geometry_, mesh_->GetFrames(), 3);
   }
 
   [[nodiscard]] std::shared_ptr<const Geometry> GetGeometry() const override
@@ -956,7 +1024,7 @@ public:
     scalar.phase = options.phase.value_or(0.);
     return scalars_->CreateFunction<Real>(
       Metadata(quantity),
-      std::make_unique<NativeFieldData>(std::move(scalar),
+      std::make_unique<NativeQuantityData>(std::move(scalar),
                                         QuantityBasis(quantity, nullptr)));
   }
 
@@ -984,7 +1052,7 @@ private:
     b.toroidal = s.itor == 1;
     return vectors_->CreateFunction<Real>(
       Metadata(Quantity::MagneticField),
-      std::make_unique<NativeFieldData>(
+      std::make_unique<NativeQuantityData>(
         std::move(b), QuantityBasis(Quantity::MagneticField,
                                     geometry_->GetCoordinateSystem())));
   }

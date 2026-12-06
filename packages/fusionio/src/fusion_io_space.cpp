@@ -103,7 +103,30 @@ struct FusionIOQuantity
   FusionIOFieldPtr field;
 };
 
-using FusionIOFieldData = ExternalFieldData<FusionIOQuantity>;
+// A quantity of a Fusion-IO source as field data; PCMS holds no values.
+class FusionIOQuantityData final : public FieldData<Real>
+{
+public:
+  FusionIOQuantityData(FusionIOQuantity quantity, ValueBasis basis)
+    : quantity(std::move(quantity)), basis_(std::move(basis))
+  {
+  }
+
+  [[nodiscard]] FieldValueType GetValueType() const override
+  {
+    return ValueTypeOf(basis_);
+  }
+
+  [[nodiscard]] const ValueBasis& GetValueBasis() const override
+  {
+    return basis_;
+  }
+
+  FusionIOQuantity quantity;
+
+private:
+  ValueBasis basis_;
+};
 
 // The query points of a Fusion-IO source located in its domain, with each
 // point's Fusion-IO search hint (sizeof_search_hint() bytes per point; for
@@ -216,7 +239,7 @@ protected:
   void EvaluateImpl(const Field<Real>& field,
                     ValueView<Real, DeviceMemorySpace> values) const override
   {
-    const auto* data = dynamic_cast<const FusionIOFieldData*>(&field.GetData());
+    const auto* data = dynamic_cast<const FusionIOQuantityData*>(&field.GetData());
     if (data == nullptr) {
       throw pcms_error(
         "FusionIOGeometry: the field is not a quantity of a Fusion-IO source");
@@ -420,21 +443,73 @@ std::shared_ptr<BoundPoints> FusionIOGeometry::BindImpl(
                                            source_);
 }
 
+// The quantities of one representation of a Fusion-IO source: Value, and
+// Gradient where Fusion-IO provides derivatives.
+class FusionIOSpace final : public FunctionSpace
+{
+public:
+  FusionIOSpace(std::shared_ptr<const FusionIOGeometry> geometry,
+                int num_components, bool derivatives)
+    : FunctionSpace(CreateEmptyLayout(geometry->GetCoordinateSystem(),
+                                      num_components),
+                    nullptr, geometry),
+      derivatives_(derivatives)
+  {
+  }
+
+  [[nodiscard]] bool Supports(DifferentialOperator op) const noexcept override
+  {
+    return op == DifferentialOperator::Value ||
+           (derivatives_ && op == DifferentialOperator::Gradient);
+  }
+
+protected:
+  [[nodiscard]] FieldDataVariant CreateFieldData(
+    Type /*storage_type*/, ValueBasis /*basis*/) const override
+  {
+    throw pcms_error("FusionIOSpace: a value type does not name a quantity; "
+                     "use Source::CreateFunction(quantity)");
+  }
+
+  void ValidateFieldData(const FieldDataVariant& data) const override
+  {
+    if (dynamic_cast<const FusionIOQuantityData*>(RealFieldData(data)) ==
+        nullptr) {
+      throw pcms_error(
+        "FusionIOSpace: the field data is not a Fusion-IO quantity");
+    }
+    FunctionSpace::ValidateFieldData(data);
+  }
+
+private:
+  PointEvaluatorVariant CreatePointEvaluatorImpl(
+    Type value_type, std::shared_ptr<const BoundPoints> bound,
+    DifferentialOperator op) const override
+  {
+    if (value_type != Type::Real) {
+      throw pcms_error("FusionIOSpace: only Real fields are evaluated");
+    }
+    auto binding = std::dynamic_pointer_cast<const FusionIOBinding>(bound);
+    if (binding == nullptr) {
+      throw pcms_error(
+        "FusionIOSpace: the points were not bound on a Fusion-IO geometry");
+    }
+    CheckGradientComponents("FusionIOSpace", op,
+                            GetLayout()->GetNumComponents());
+    return std::unique_ptr<PointEvaluator<Real>>(
+      std::make_unique<FusionIOEvaluator>(std::move(binding), op,
+                                          GetLayout()));
+  }
+
+  bool derivatives_;
+};
+
 std::shared_ptr<const FunctionSpace> CreateFusionIOSpace(
   std::shared_ptr<const FusionIOGeometry> geometry, int num_components,
   bool derivatives)
 {
-  using enum DifferentialOperator;
-  return CreateExternalSpace<FusionIOBinding, FusionIOQuantity>(
-    "FusionIOGeometry", std::move(geometry), num_components,
-    derivatives ? std::set{Gradient} : std::set<DifferentialOperator>{},
-    [](std::shared_ptr<const FusionIOBinding> bound, DifferentialOperator op,
-       std::shared_ptr<const FieldLayout> layout) {
-      CheckGradientComponents("FusionIOGeometry", op,
-                              layout->GetNumComponents());
-      return std::make_unique<FusionIOEvaluator>(std::move(bound), op,
-                                                 std::move(layout));
-    });
+  return std::make_shared<FusionIOSpace>(std::move(geometry), num_components,
+                                         derivatives);
 }
 
 namespace
@@ -545,7 +620,7 @@ public:
                  ProvidesDerivatives(source_->GetFormat(), quantity))
       ->CreateFunction<Real>(
         Metadata(quantity),
-        std::make_unique<FusionIOFieldData>(
+        std::make_unique<FusionIOQuantityData>(
           FusionIOQuantity{source_, source_->GetField(quantity, fio_options)},
           QuantityBasis(quantity, geometry_->GetCoordinateSystem())));
   }

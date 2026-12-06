@@ -130,7 +130,30 @@ struct NimrodQuantity
   int eq;
 };
 
-using NimrodFieldData = ExternalFieldData<NimrodQuantity>;
+// A quantity of a NIMROD dump as field data; PCMS holds no values.
+class NimrodQuantityData final : public FieldData<Real>
+{
+public:
+  NimrodQuantityData(NimrodQuantity quantity, ValueBasis basis)
+    : quantity(std::move(quantity)), basis_(std::move(basis))
+  {
+  }
+
+  [[nodiscard]] FieldValueType GetValueType() const override
+  {
+    return ValueTypeOf(basis_);
+  }
+
+  [[nodiscard]] const ValueBasis& GetValueBasis() const override
+  {
+    return basis_;
+  }
+
+  NimrodQuantity quantity;
+
+private:
+  ValueBasis basis_;
+};
 
 // The query points of a NIMROD dump with each point's search guess: the
 // logical coordinates nimeval found the point at, which it starts the next
@@ -275,7 +298,7 @@ protected:
   void EvaluateImpl(const Field<Real>& field,
                     ValueView<Real, DeviceMemorySpace> values) const override
   {
-    const auto* data = dynamic_cast<const NimrodFieldData*>(&field.GetData());
+    const auto* data = dynamic_cast<const NimrodQuantityData*>(&field.GetData());
     if (data == nullptr) {
       throw pcms_error(
         "NimrodGeometry: the field is not a quantity of a NIMROD source");
@@ -327,22 +350,62 @@ private:
   std::shared_ptr<const NimrodBinding> bound_;
 };
 
-// The space of the quantities with `num_components` components of a dump.
-// NIMROD is one representation: every single-component quantity of a dump has
-// a gradient (dmode 1).
-std::shared_ptr<const FunctionSpace> CreateNimrodSpace(
-  std::shared_ptr<const NimrodGeometry> geometry, int num_components)
+// The quantities with `num_components` components of a dump. NIMROD is one
+// representation: every single-component quantity of a dump has a gradient
+// (dmode 1).
+class NimrodSpace final : public FunctionSpace
 {
-  return CreateExternalSpace<NimrodBinding, NimrodQuantity>(
-    "NimrodGeometry", std::move(geometry), num_components,
-    {DifferentialOperator::Gradient},
-    [](std::shared_ptr<const NimrodBinding> bound, DifferentialOperator op,
-       std::shared_ptr<const FieldLayout> layout) {
-      CheckGradientComponents("NimrodGeometry", op, layout->GetNumComponents());
-      return std::make_unique<NimrodEvaluator>(std::move(bound), op,
-                                               std::move(layout));
-    });
-}
+public:
+  NimrodSpace(std::shared_ptr<const NimrodGeometry> geometry,
+              int num_components)
+    : FunctionSpace(CreateEmptyLayout(geometry->GetCoordinateSystem(),
+                                      num_components),
+                    nullptr, geometry)
+  {
+  }
+
+  [[nodiscard]] bool Supports(DifferentialOperator op) const noexcept override
+  {
+    return op == DifferentialOperator::Value ||
+           op == DifferentialOperator::Gradient;
+  }
+
+protected:
+  [[nodiscard]] FieldDataVariant CreateFieldData(
+    Type /*storage_type*/, ValueBasis /*basis*/) const override
+  {
+    throw pcms_error("NimrodSpace: a value type does not name a quantity; "
+                     "use Source::CreateFunction(quantity)");
+  }
+
+  void ValidateFieldData(const FieldDataVariant& data) const override
+  {
+    if (dynamic_cast<const NimrodQuantityData*>(RealFieldData(data)) ==
+        nullptr) {
+      throw pcms_error("NimrodSpace: the field data is not a NIMROD quantity");
+    }
+    FunctionSpace::ValidateFieldData(data);
+  }
+
+private:
+  PointEvaluatorVariant CreatePointEvaluatorImpl(
+    Type value_type, std::shared_ptr<const BoundPoints> bound,
+    DifferentialOperator op) const override
+  {
+    if (value_type != Type::Real) {
+      throw pcms_error("NimrodSpace: only Real fields are evaluated");
+    }
+    auto binding = std::dynamic_pointer_cast<const NimrodBinding>(bound);
+    if (binding == nullptr) {
+      throw pcms_error(
+        "NimrodSpace: the points were not bound on a NIMROD geometry");
+    }
+    CheckGradientComponents("NimrodSpace", op,
+                            GetLayout()->GetNumComponents());
+    return std::unique_ptr<PointEvaluator<Real>>(
+      std::make_unique<NimrodEvaluator>(std::move(binding), op, GetLayout()));
+  }
+};
 
 } // namespace
 
@@ -512,7 +575,7 @@ public:
     const auto [components, vector] = found->second;
     auto& space = spaces_[components];
     if (space == nullptr) {
-      space = CreateNimrodSpace(geometry_, components);
+      space = std::make_shared<NimrodSpace>(geometry_, components);
     }
     auto basis = QuantityBasis(quantity, geometry_->GetCoordinateSystem());
     if (quantity == Quantity::Temperature) {
@@ -521,7 +584,7 @@ public:
     }
     return space->CreateFunction<Real>(
       Metadata(quantity),
-      std::make_unique<NimrodFieldData>(
+      std::make_unique<NimrodQuantityData>(
         NimrodQuantity{source_, name,
                        NimevalPart(options.part.value_or(Part::Total))},
         std::move(basis)));

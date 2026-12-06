@@ -1,15 +1,13 @@
 #ifndef FUSIONIO_SRC_HOST_EVALUATION_HPP
 #define FUSIONIO_SRC_HOST_EVALUATION_HPP
 
-// Private: what the function spaces wrapping external host evaluators
-// (Fusion-IO 1.x, NIMROD's nimeval) share. Their fields hold no values in
-// PCMS; each names a quantity of the external source.
+// Private: what the spaces of external host evaluators (Fusion-IO 1.x,
+// NIMROD's nimeval) and the native evaluator share.
 
 #include "pcms/field/differential_operator.hpp"
 #include "pcms/field/field_data.hpp"
 #include "pcms/field/function_space.hpp"
 #include "pcms/field/function_spaces.hpp"
-#include "pcms/field/point_evaluator_factory.hpp"
 #include "pcms/field/value_view.hpp"
 #include "pcms/geometry/bound_points.hpp"
 #include "pcms/geometry/geometry.hpp"
@@ -17,9 +15,7 @@
 #include "pcms/utility/assert.hpp"
 #include "pcms/utility/coordinate_systems/cylindrical.hpp"
 #include <Kokkos_Core.hpp>
-#include <functional>
 #include <memory>
-#include <set>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -32,34 +28,6 @@ namespace fusionio::detail
 using HostRows =
   Kokkos::View<pcms::Real**, Kokkos::LayoutRight, pcms::HostMemorySpace>;
 
-/// A quantity of an external source as PCMS field data. PCMS holds none of
-/// its values, so it provides no DOFAccess.
-template <typename Quantity>
-class ExternalFieldData final : public pcms::FieldData<pcms::Real>
-{
-public:
-  ExternalFieldData(Quantity quantity, pcms::ValueBasis basis)
-    : quantity(std::move(quantity)), basis_(std::move(basis))
-  {
-  }
-
-  [[nodiscard]] pcms::FieldValueType GetValueType() const override
-  {
-    return basis_.Rank() == 0 ? pcms::FieldValueType::Scalar
-                              : pcms::FieldValueType::Vector;
-  }
-
-  [[nodiscard]] const pcms::ValueBasis& GetValueBasis() const override
-  {
-    return basis_;
-  }
-
-  Quantity quantity;
-
-private:
-  pcms::ValueBasis basis_;
-};
-
 /// Throws unless `op` of a quantity with `num_components` components is
 /// supported: only single-component quantities have gradients so far.
 inline void CheckGradientComponents(std::string_view space,
@@ -71,6 +39,22 @@ inline void CheckGradientComponents(std::string_view space,
                            ": derivatives of quantities with more than one "
                            "component are not supported yet");
   }
+}
+
+/// The FieldValueType of values in `basis`.
+inline pcms::FieldValueType ValueTypeOf(const pcms::ValueBasis& basis)
+{
+  return basis.Rank() == 0 ? pcms::FieldValueType::Scalar
+                           : pcms::FieldValueType::Vector;
+}
+
+/// The FieldData<Real> of `data`, or null for another value type.
+inline const pcms::FieldData<pcms::Real>* RealFieldData(
+  const pcms::FieldDataVariant& data)
+{
+  const auto* real =
+    std::get_if<std::unique_ptr<pcms::FieldData<pcms::Real>>>(&data);
+  return real != nullptr ? real->get() : nullptr;
 }
 
 /// Throws that `quantity` is not one of `available`.
@@ -86,36 +70,6 @@ inline void CheckGradientComponents(std::string_view space,
     std::string(source) + ": \"" + std::string(quantity) +
     "\" is not a quantity of this source; it has: " + list);
 }
-
-/// @brief A space whose fields name a quantity of an external source
-///        (ExternalFieldData<Quantity>): creating a field from a value type
-///        and basis throws.
-template <typename Quantity>
-class ExternalSpace final : public pcms::FunctionSpace
-{
-public:
-  using pcms::FunctionSpace::FunctionSpace;
-
-protected:
-  [[nodiscard]] pcms::FieldDataVariant CreateFieldData(
-    pcms::Type /*storage_type*/, pcms::ValueBasis /*basis*/) const override
-  {
-    throw pcms::pcms_error("fusionio: a value type does not name a quantity; "
-                           "use Source::CreateFunction(quantity)");
-  }
-
-  void ValidateFieldData(const pcms::FieldDataVariant& data) const override
-  {
-    const auto* real =
-      std::get_if<std::unique_ptr<pcms::FieldData<pcms::Real>>>(&data);
-    if (real == nullptr || dynamic_cast<const ExternalFieldData<Quantity>*>(
-                             real->get()) == nullptr) {
-      throw pcms::pcms_error(
-        "fusionio: the field data is not a quantity of this space's source");
-    }
-    pcms::FunctionSpace::ValidateFieldData(data);
-  }
-};
 
 /// Host views of query points, one row per point.
 using HostPoints =
@@ -248,91 +202,6 @@ void CopyToOutput(const HostRows& rows, const Output& out)
         }
       });
   }
-}
-
-/// Creates the evaluators of the quantities of one representation of an
-/// external source from BoundPoints of kind `Bound` (a local version of
-/// PCMS's internal TypedPointEvaluatorFactory).
-template <typename Bound>
-class ExternalEvaluatorFactory final : public pcms::PointEvaluatorFactory
-{
-public:
-  using Create =
-    std::function<std::unique_ptr<pcms::PointEvaluator<pcms::Real>>(
-      std::shared_ptr<const Bound>, pcms::DifferentialOperator)>;
-
-  /// @param name for error messages
-  /// @param supported the operators `create` implements besides Value
-  ExternalEvaluatorFactory(std::string name,
-                           std::shared_ptr<const pcms::Geometry> geometry,
-                           std::set<pcms::DifferentialOperator> supported,
-                           Create create)
-    : name_(std::move(name)),
-      geometry_(std::move(geometry)),
-      supported_(std::move(supported)),
-      create_(std::move(create))
-  {
-    supported_.insert(pcms::DifferentialOperator::Value);
-  }
-
-  [[nodiscard]] std::shared_ptr<const pcms::Geometry> GetGeometry()
-    const noexcept override
-  {
-    return geometry_;
-  }
-
-  [[nodiscard]] bool Supports(
-    pcms::DifferentialOperator op) const noexcept override
-  {
-    return supported_.contains(op);
-  }
-
-protected:
-  // PointEvaluatorFactory::CreatePointEvaluator has checked the geometry and
-  // the operator.
-  pcms::PointEvaluatorVariant CreatePointEvaluatorImpl(
-    pcms::Type value_type, std::shared_ptr<const pcms::BoundPoints> bound,
-    pcms::DifferentialOperator op) const override
-  {
-    if (value_type != pcms::Type::Real) {
-      throw pcms::pcms_error(name_ + ": only Real fields are evaluated");
-    }
-    auto typed = std::dynamic_pointer_cast<const Bound>(std::move(bound));
-    if (typed == nullptr) {
-      throw pcms::pcms_error(name_ + ": BoundPoints of an unexpected kind");
-    }
-    return create_(std::move(typed), op);
-  }
-
-private:
-  std::string name_;
-  std::shared_ptr<const pcms::Geometry> geometry_;
-  std::set<pcms::DifferentialOperator> supported_;
-  Create create_;
-};
-
-/// The space of the quantities of one representation of an external source
-/// on `geometry`: `num_components` components, evaluated by the evaluators
-/// `create(bound, op, layout)` returns for the BoundPoints `bound` of kind
-/// `Bound` (see ExternalEvaluatorFactory). PCMS holds none of the values: its
-/// functions name quantities (ExternalFieldData<Quantity>).
-template <typename Bound, typename Quantity, typename CreateEvaluator>
-std::shared_ptr<const pcms::FunctionSpace> CreateExternalSpace(
-  std::string name, std::shared_ptr<const pcms::Geometry> geometry,
-  int num_components, std::set<pcms::DifferentialOperator> supported,
-  CreateEvaluator create)
-{
-  std::shared_ptr<const pcms::FieldLayout> layout =
-    pcms::CreateEmptyLayout(geometry->GetCoordinateSystem(), num_components);
-  auto evaluator = std::make_shared<ExternalEvaluatorFactory<Bound>>(
-    std::move(name), geometry, std::move(supported),
-    [layout, create = std::move(create)](std::shared_ptr<const Bound> bound,
-                                         pcms::DifferentialOperator op) {
-      return std::unique_ptr<pcms::PointEvaluator<pcms::Real>>(
-        create(std::move(bound), op, layout));
-    });
-  return std::make_shared<ExternalSpace<Quantity>>(
-    std::move(layout), std::move(evaluator), std::move(geometry));
 }
 
 } // namespace fusionio::detail

@@ -276,7 +276,7 @@ TEST_CASE("Fusion-IO evaluation errors")
     psi.GetSpace().CreateFunction<Real>(
       {.name = "psi"}, std::make_unique<pcms::detail::SimpleFieldData<Real>>(
                          psi.GetSpace().GetLayout(), pcms::ValueBasis{})),
-    ContainsSubstring("not a quantity of this space's source"));
+    ContainsSubstring("is not a Fusion-IO quantity"));
   REQUIRE_THROWS_WITH(
     fusionio::detail::OpenFusionIOSource(fusionio::Format::GEQDSK, "missing"),
     ContainsSubstring("could not open"));
