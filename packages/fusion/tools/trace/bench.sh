@@ -7,6 +7,8 @@
 #   LINES     field-line counts; default: "4000 40000"
 #   TRANSITS  toroidal transits; default: 20
 #   STEPS     steps per transit; default: 100
+#   OUTPUT    0 for no output files in any run (-pout 0 -qout 0): the
+#             integration alone; default: 1
 #   WRAPPED   1 to run the wrapped (Fusion-IO 1.x) evaluation, 0 not to;
 #             default: 1 for a host build, 0 for a GPU build (the wrapped
 #             evaluation runs on the host, and ranks sharing a GPU contend)
@@ -15,7 +17,7 @@
 # on OMP_NUM_THREADS threads (default: all cores) of an OpenMP build.
 set -euo pipefail
 if [ $# -ne 3 ]; then
-  sed -n '2,15p' "$0"
+  sed -n '2,17p' "$0"
   exit 1
 fi
 FIO=$(realpath "$1")
@@ -50,6 +52,9 @@ for p in ${LINES:-4000 40000}; do
   # seeds from R = 1.5 to 2.5, inside the example's mesh (it ends at R ~ 2.94)
   dR=$(awk -v p="$p" 'BEGIN { printf "%.10g", 1.0 / p }')
   A=(-m3dc1 "$DATA" -R0 1.5 -Z0 0 -dR "$dR" -p "$p" -t "$TRANSITS" -s "$STEPS")
+  if [ "${OUTPUT:-1}" = 0 ]; then
+    A+=(-pout 0 -qout 0)
+  fi
   echo "=== $p lines, $TRANSITS transits of $STEPS steps; $NP ranks for the CPU runs"
   # one OpenMP thread per rank: more oversubscribe the cores
   run "1x-np$NP-$p" env OMP_NUM_THREADS=1 mpirun -np "$NP" "$TRACE" "${A[@]}"
