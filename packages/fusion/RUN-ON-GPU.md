@@ -138,14 +138,14 @@ mkdir -p wrapped native omega_h
 With `-timing` the tracer prints, per rank, the number of point evaluations
 and the time spent locating the RK4 stages' points (`locate`), evaluating
 the field there (`evaluate`), advancing the lines (`RK4 updates`), and
-copying to and from the device (`upload`: the seeds; `download`: the
-punctures, when their buffer fills and at the end, and the lines' results).
-Each phase is fenced, so it does not absorb the device work of the one
-before. The lines stay on the device: within the step loop the host reads
-only the number of active lines, once per toroidal transit. The three runs
-must report the same number of point evaluations and lose the same lines;
-their `punctures.out` and `q.out` agree to the evaluators' round-off amplified by
-the tracing (up to about 1e-4 relative after 40 transits). Use seeds
+copying to and from the device (`upload`: the seeds; `download`: each
+plane's punctures and, at the end, the lines' results), and writing
+`fio_trace.bp` with ADIOS2 (`output`). Each phase is fenced, so it does not
+absorb the device work of the one before. The lines stay on the device, a
+lost line masked inactive: within the step loop the host only copies each
+plane's punctures. The three runs must report the same number of point
+evaluations and lose the same lines; their `fio_trace.bp` (punctures and q)
+agree to the evaluators' round-off amplified by the tracing (up to about 1e-4 relative after 40 transits). Use seeds
 inside the mesh to time it: with the example's `-dR 0.05 -p 1000` only
 about 23 of the 1000 seeds are inside (the mesh ends at R = 2.94); the
 others are lost in the first stage and dropped from the batch after the

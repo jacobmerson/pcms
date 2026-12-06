@@ -3,8 +3,9 @@
 // 2024 Nathaniel Ferraro, MIT License) to the batched pcms::fusion API.
 //
 // The command line, q.out, the gnuplot scripts and the fixed-step RK4
-// integration in phi are those of trace; the punctures of all surfaces go to
-// one file, punctures.out, instead of one out<n> per surface. What changes is
+// integration in phi are those of trace; the output is one ADIOS2 file,
+// fio_trace.bp, instead of trace's text files (plot it with plot_trace.py).
+// What changes is
 // the order of work: trace integrates one field line at a time with one
 // Fusion-IO call per point, while this integrates all of a rank's field lines
 // together, with one batched evaluation per RK4 stage, and keeps them on the
@@ -23,22 +24,19 @@
 #include <pcms/utility/arrays.hpp>
 #include <pcms/utility/memory_spaces.hpp>
 #include <Kokkos_Core.hpp>
+#include <adios2.h>
 #include <mpi.h>
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
-#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
-#include <fstream>
-#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <map>
 #include <memory>
 #include <numbers>
-#include <numeric>
 #include <optional>
 #include <string>
 #include <utility>
@@ -104,7 +102,8 @@ void ForEach(const char* label, size_t n, const Functor& functor)
 struct PhaseTimes
 {
   bool fence = false;
-  double upload = 0, locate = 0, evaluate = 0, integrate = 0, download = 0;
+  double upload = 0, locate = 0, evaluate = 0, integrate = 0, download = 0,
+         output = 0;
 
   /// Runs `work`, adding its time to `phase`.
   template <typename Work>
@@ -141,6 +140,61 @@ pcms::ValueView<Real, pcms::DeviceMemorySpace> Values(
 {
   return {function.GetData().GetValueBasis(), pcms::MakeRank2View(values)};
 }
+
+/// Row-major rows, the layout of the output file's arrays.
+using OutputRows =
+  Kokkos::View<Real**, Kokkos::LayoutRight, pcms::DeviceMemorySpace>;
+
+/// The run's output, fio_trace.bp: a step per plane crossing with the plane's
+/// angle and every line's puncture (R, Z, theta about the axis in degrees,
+/// normalized flux; NaN for lost lines), then a step with each line's r and
+/// q. Each rank writes its block of lines [start, start + count).
+class Output
+{
+public:
+  Output(size_t lines, size_t start, size_t count, bool root)
+    : adios_(MPI_COMM_WORLD), io_(adios_.DeclareIO("fio_trace")), root_(root)
+  {
+    io_.SetEngine("BP5");
+    io_.SetParameter("AsyncWrite", "Guided");
+    punctures_ = io_.DefineVariable<double>("punctures", {lines, 4}, {start, 0},
+                                            {count, 4});
+    plane_ = io_.DefineVariable<double>("plane");
+    r_ = io_.DefineVariable<double>("r", {lines}, {start}, {count});
+    q_ = io_.DefineVariable<double>("q", {lines}, {start}, {count});
+    engine_ = io_.Open("fio_trace.bp", adios2::Mode::Write);
+  }
+  Output(const Output&) = delete;
+  Output& operator=(const Output&) = delete;
+  ~Output() { engine_.Close(); }
+
+  /// Writes the punctures `rows` of the plane at `angle` degrees.
+  void Punctures(double angle, const double* rows)
+  {
+    engine_.BeginStep();
+    if (root_) {
+      engine_.Put(plane_, angle, adios2::Mode::Sync);
+    }
+    engine_.Put(punctures_, rows, adios2::Mode::Sync);
+    engine_.EndStep();
+  }
+
+  /// Writes the lines' r and q.
+  void Q(const std::vector<double>& r, const std::vector<double>& q)
+  {
+    engine_.BeginStep();
+    engine_.Put(r_, r.data(), adios2::Mode::Sync);
+    engine_.Put(q_, q.data(), adios2::Mode::Sync);
+    engine_.EndStep();
+  }
+
+private:
+  adios2::ADIOS adios_;
+  adios2::IO io_;
+  adios2::Variable<double> punctures_, plane_, r_, q_;
+  adios2::Engine engine_;
+  bool root_;
+};
 
 /// A field line on the device: its position, the step's RK4 sum, and trace's
 /// transit counts for q.
@@ -265,6 +319,29 @@ void Stage(const LineStates& lines, int stage, Real dphi, const DeviceReals& b,
     });
 }
 
+/// The output rows of the lines' plane crossings: R, Z, theta about `axis`
+/// in degrees and the normalized flux `psi` (0 without), NaN where a line
+/// did not cross.
+void PunctureRows(const DeviceReals& crossing, const Flags& crossed,
+                  const DeviceReals& psi, bool with_psi,
+                  Kokkos::Array<Real, 2> axis, const OutputRows& rows)
+{
+  ForEach(
+    "fio_trace::PunctureRows", crossed.extent(0), KOKKOS_LAMBDA(size_t m) {
+      if (crossed(m) == 0) {
+        for (int c = 0; c < 4; ++c) {
+          rows(m, c) = NaN;
+        }
+        return;
+      }
+      const Real R = crossing(m, 0), Z = crossing(m, 2);
+      rows(m, 0) = R;
+      rows(m, 1) = Z;
+      rows(m, 2) = Kokkos::atan2(Z - axis[1], R - axis[0]) * 180. / Pi;
+      rows(m, 3) = with_psi && !Kokkos::isnan(psi(m, 0)) ? psi(m, 0) : 0.;
+    });
+}
+
 /// Field lines integrated together in phi (trace_integrator::integrate with
 /// step_rk4, one line per seed point), on the device. Each RK4 stage locates
 /// its points, evaluates the field there and runs one kernel that consumes it
@@ -288,21 +365,17 @@ public:
     }
   }
 
-  /// A field line: its surface, seed point and q.
+  /// A field line: its seed point and q.
   struct Line
   {
-    int surface;
     Real R, Z;
     int toroidal_transits = 0;
     Real q = 0;
   };
 
-  /// The punctures, rows of six: surface, plane angle (degrees),
-  /// R, Z, theta about the axis (degrees) and normalized flux.
-  std::vector<Real> punctures;
-
-  /// Integrates `lines` from phi0; lines that leave the domain stop there.
-  void Integrate(std::vector<Line>& lines, Real phi0)
+  /// Integrates `lines` from phi0, writing their punctures to `output` (if
+  /// any); lines that leave the domain stop there.
+  void Integrate(std::vector<Line>& lines, Real phi0, Output* output)
   {
     const Real pd = p_.reverse ? -period_ : period_;
     const Real dphi = pd / p_.steps_per_transit;
@@ -330,6 +403,8 @@ public:
       crossing_ = DeviceReals("fio_trace_crossing", n, 3);
       crossed_ = Flags("fio_trace_crossed", n);
       psi_ = DeviceReals("fio_trace_psi_norm", n, 1);
+      rows_ = OutputRows("fio_trace_rows", n, 4);
+      host_rows_ = Kokkos::create_mirror_view(rows_);
       WritePoints(states_, step_phi(phi0), Axis(), points_);
     });
     Real phi = phi0;
@@ -361,8 +436,8 @@ public:
       }
       evaluations += 4 * static_cast<long>(n);
       phi += dphi;
-      if (plot) {
-        Puncture(pl, lines);
+      if (plot && output != nullptr) {
+        Puncture(pl, *output);
       }
     }
     Kokkos::View<LineState*, Kokkos::HostSpace> states;
@@ -405,37 +480,22 @@ private:
     });
   }
 
-  // Appends the lines' crossings of plane pl in the last step to the
-  // punctures, with the normalized flux at trace's first plane.
-  void Puncture(Real pl, std::vector<Line>& lines)
+  // Writes the lines' crossings of plane pl in the last step, with the
+  // normalized flux at trace's first plane.
+  void Puncture(Real pl, Output& output)
   {
     if (psi_norm_points_) {
       const auto& psi_norm = *field_.psi_norm;
       psi_norm_points_->Locate(Coordinates(psi_norm_system_, crossing_));
       psi_norm_points_->Evaluate(psi_norm, Values(psi_norm, psi_));
     }
-    decltype(Kokkos::create_mirror_view(crossing_)) crossing, psi;
-    decltype(Kokkos::create_mirror_view(crossed_)) crossed;
     times.Time(times.download, [&]() {
-      crossing =
-        Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, crossing_);
-      crossed =
-        Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, crossed_);
-      psi = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, psi_);
+      PunctureRows(crossing_, crossed_, psi_, psi_norm_points_.has_value(),
+                   field_.axis, rows_);
+      Kokkos::deep_copy(host_rows_, rows_);
     });
-    const Real R0 = field_.axis[0];
-    const Real Z0 = field_.axis[1];
-    for (size_t m = 0; m < lines.size(); ++m) {
-      if (crossed(m) == 0) {
-        continue;
-      }
-      const Real R = crossing(m, 0), Z = crossing(m, 2);
-      const Real theta = std::atan2(Z - Z0, R - R0) * 180. / Pi;
-      punctures.insert(
-        punctures.end(),
-        {static_cast<Real>(lines[m].surface), pl * 180. / Pi, R, Z, theta,
-         psi_norm_points_ && !std::isnan(psi(m, 0)) ? psi(m, 0) : 0.});
-    }
+    times.Time(times.output,
+               [&]() { output.Punctures(pl * 180. / Pi, host_rows_.data()); });
   }
 
   const TraceField& field_;
@@ -454,6 +514,9 @@ private:
   // it crossed (was active), and the normalized flux there
   DeviceReals crossing_, psi_;
   Flags crossed_;
+  // the output rows of the crossings, and their host copy
+  OutputRows rows_;
+  OutputRows::host_mirror_type host_rows_;
 };
 
 // trace's create_source: -m3dc1 <file> <ts> <factor> <shift>, -geqdsk <file>,
@@ -534,7 +597,9 @@ void PrintHelp()
     << " the lines and copying them (each fenced), and -native to evaluate\n"
     << " M3D-C1 sources natively. Sources: -m3dc1 <c1_file> <ts> <factor>\n"
     << " <shift>, -geqdsk <gfile>, -gpec <dir>. Several sources are summed\n"
-    << " before tracing; they must be of one file.\n"
+    << " before tracing; they must be of one file. The punctures (-pout 1)\n"
+    << " and q (-qout 1) go to fio_trace.bp (ADIOS2); plot them with\n"
+    << " plot_trace.py fio_trace.bp.\n"
     << std::endl;
 }
 
@@ -622,67 +687,6 @@ bool ParseCommandLine(int argc, char* argv[], Parameters& p,
   return true;
 }
 
-void WriteGnuplotScripts(const Parameters& p)
-{
-  std::ofstream("gplot")
-    << "set size ratio -1\nset xlabel 'R'\nset ylabel 'Z'\n"
-    << "set pointsize 0.1\nset mapping cartesian\n"
-    << "plot 'punctures.out' using 3:4:1 lc variable title ''" << std::endl;
-  std::ofstream("gplotpsi")
-    << "set size ratio 1\nset xlabel 'theta'\nset ylabel 'psi'\n"
-    << "set pointsize 0.1\nset mapping cartesian\n"
-    << "plot [-180:180] 'punctures.out' using 5:6:1 lc variable title ''"
-    << std::endl;
-  std::ofstream("gplot3D")
-    << "set size ratio 1\nset xlabel 'X'\nset ylabel 'Y'\n"
-    << "set zlabel 'Z'\nset pointsize 0.1\nset mapping cylindrical\n"
-    << "set angles degrees\nsplot 'punctures.out' u 2:4:3:1"
-    << (p.nplanes > 12 ? " w lines" : "") << " lc variable title ''"
-    << std::endl;
-}
-
-/// Writes the punctures of all ranks, gathered on rank 0, to punctures.out:
-/// one row per puncture, grouped by surface (a blank line between surfaces)
-/// and in integration order within one.
-void WritePunctures(const std::vector<Real>& local, int rank, int size)
-{
-  constexpr int Columns = 6;
-  const int count = static_cast<int>(local.size());
-  std::vector<int> counts(size), offsets(size);
-  MPI_Gather(&count, 1, MPI_INT, counts.data(), 1, MPI_INT, 0, MPI_COMM_WORLD);
-  for (int r = 1; r < size; ++r) {
-    offsets[r] = offsets[r - 1] + counts[r - 1];
-  }
-  std::vector<Real> all(rank == 0 ? offsets[size - 1] + counts[size - 1] : 0);
-  MPI_Gatherv(local.data(), count, MPI_DOUBLE, all.data(), counts.data(),
-              offsets.data(), MPI_DOUBLE, 0, MPI_COMM_WORLD);
-  if (rank != 0) {
-    return;
-  }
-  std::vector<size_t> rows(all.size() / Columns);
-  std::iota(rows.begin(), rows.end(), size_t{0});
-  std::ranges::stable_sort(rows, [&](size_t a, size_t b) {
-    return all[Columns * a] < all[Columns * b];
-  });
-  std::string text;
-  text.reserve(rows.size() * (Columns * 20 + 1) + 1);
-  char buffer[32];
-  for (size_t i = 0; i < rows.size(); ++i) {
-    const Real* row = &all[Columns * rows[i]];
-    if (i > 0 && row[0] != all[Columns * rows[i - 1]]) {
-      text += '\n';
-    }
-    std::snprintf(buffer, sizeof(buffer), "%d", static_cast<int>(row[0]));
-    text += buffer;
-    for (int c = 1; c < Columns; ++c) {
-      std::snprintf(buffer, sizeof(buffer), " %.12e", row[c]);
-      text += buffer;
-    }
-    text += '\n';
-  }
-  std::ofstream("punctures.out") << text;
-}
-
 int Run(int argc, char* argv[], int rank, int size)
 {
   Parameters p;
@@ -718,18 +722,17 @@ int Run(int argc, char* argv[], int rank, int size)
   if (p.dR0 == 0.) {
     p.dR0 = p.dR;
   }
-  if (rank == 0 && p.pout) {
-    WriteGnuplotScripts(p);
-  }
-
-  // Surfaces are dealt round-robin to ranks, as in trace.
-  std::vector<int> mine;
-  for (int s = rank; s < p.surfaces; s += size) {
-    mine.push_back(s);
-  }
+  // Each rank traces a block of the surfaces, one seed point each.
+  const int first =
+    rank * (p.surfaces / size) + std::min(rank, p.surfaces % size);
+  const int count = p.surfaces / size + (rank < p.surfaces % size ? 1 : 0);
   std::vector<FieldLines::Line> lines;
-  for (const int s : mine) {
-    lines.push_back({s, p.R0 + p.dR0 + p.dR * s, p.Z0 + p.dZ0 + p.dZ * s});
+  for (int s = first; s < first + count; ++s) {
+    lines.push_back({p.R0 + p.dR0 + p.dR * s, p.Z0 + p.dZ0 + p.dZ * s});
+  }
+  std::optional<Output> output;
+  if (p.pout || p.qout) {
+    output.emplace(p.surfaces, first, count, rank == 0);
   }
   // the sources' fields are static, so they are summed once, before tracing
   std::vector<pcms::fusion::SumTerm> terms;
@@ -742,7 +745,7 @@ int Run(int argc, char* argv[], int rank, int size)
   FieldLines tracer(field, p, period);
   tracer.times.fence = p.timing;
   const auto start = std::chrono::steady_clock::now();
-  tracer.Integrate(lines, p.phi0);
+  tracer.Integrate(lines, p.phi0, p.pout && output ? &*output : nullptr);
   const double seconds =
     std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
       .count();
@@ -758,60 +761,27 @@ int Run(int argc, char* argv[], int rank, int size)
               << "rank " << rank << ": " << t.upload << " s upload, "
               << t.locate << " s locate, " << t.evaluate << " s evaluate, "
               << t.integrate << " s RK4 updates, " << t.download
-              << " s download" << std::endl;
+              << " s download, " << t.output << " s output" << std::endl;
   }
 
-  if (p.pout) {
-    const auto write_start = std::chrono::steady_clock::now();
-    WritePunctures(tracer.punctures, rank, size);
-    if (p.timing && rank == 0) {
-      std::cerr << "rank 0: "
-                << std::chrono::duration<double>(
-                     std::chrono::steady_clock::now() - write_start)
-                     .count()
-                << " s writing punctures.out" << std::endl;
+  if (p.qout && output) {
+    // r from the axis, and q: NaN without a full toroidal transit, as trace's
+    // transit-weighted mean
+    std::vector<double> r(lines.size()), q(lines.size());
+    for (size_t j = 0; j < lines.size(); ++j) {
+      const Real dR = lines[j].R - R_axis, dZ = lines[j].Z - Z_axis;
+      r[j] = std::sqrt(dR * dR + dZ * dZ);
+      const Real transits = lines[j].toroidal_transits;
+      q[j] = lines[j].q * transits / transits;
     }
+    output->Q(r, q);
   }
-
-  // Gather r and q of every surface on rank 0, in surface order.
-  // q.out holds the mean, min and max of q over a surface's seed points,
-  // trace's mean weighted by toroidal transits; with one seed point per
-  // surface they agree, except that the mean is NaN without a full transit.
-  std::vector<Real> local(3 * lines.size());
-  for (size_t j = 0; j < lines.size(); ++j) {
-    const int s = mine[j];
-    const Real R = p.R0 + p.dR0 + p.dR * s;
-    const Real Z = p.Z0 + p.dZ0 + p.dZ * s;
-    const Real transits = lines[j].toroidal_transits;
-    local[3 * j] =
-      std::sqrt((R - R_axis) * (R - R_axis) + (Z - Z_axis) * (Z - Z_axis));
-    // trace's transit-weighted mean, kept as q * transits / transits so it
-    // matches trace bit for bit (and is NaN without a full transit).
-    local[3 * j + 1] = lines[j].q * transits / transits;
-    local[3 * j + 2] = lines[j].q;
-  }
-  std::vector<int> counts(size), offsets(size);
-  const int count = static_cast<int>(local.size());
-  MPI_Gather(&count, 1, MPI_INT, counts.data(), 1, MPI_INT, 0, MPI_COMM_WORLD);
-  for (int r = 1; r < size; ++r) {
-    offsets[r] = offsets[r - 1] + counts[r - 1];
-  }
-  std::vector<Real> all(3 * p.surfaces);
-  MPI_Gatherv(local.data(), count, MPI_DOUBLE, all.data(), counts.data(),
-              offsets.data(), MPI_DOUBLE, 0, MPI_COMM_WORLD);
-  if (rank == 0 && p.qout) {
-    std::ofstream q("q.out");
-    for (int s = 0; s < p.surfaces; ++s) {
-      // Surface s is the (s / size)-th surface of rank s % size.
-      const int i = offsets[s % size] + 3 * (s / size);
-      q << all[i] << '\t' << all[i + 1] << '\t' << all[i + 2] << '\t'
-        << all[i + 2] << '\n';
-    }
-  }
+  output.reset();
   if (rank == 0) {
     std::cerr << "===============================\n"
               << "Poincare computation complete.\n"
-              << "To view Poincare plot, use 'gnuplot gplot'" << std::endl;
+              << "To view the Poincare plot, use plot_trace.py fio_trace.bp"
+              << std::endl;
   }
   return 0;
 }

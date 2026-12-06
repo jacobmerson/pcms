@@ -117,9 +117,12 @@ install(FILES ${CMAKE_CURRENT_BINARY_DIR}/pcms_fusion-config.cmake
 option(PCMS_FUSION_BUILD_TOOLS "Build the Fusion-IO tools (fio_trace)" ON)
 if(PCMS_FUSION_BUILD_TOOLS AND PCMS_FUSION_ENABLE_WRAPPED)
   find_package(MPI REQUIRED COMPONENTS CXX)
+  find_package(adios2 REQUIRED COMPONENTS CXX MPI)
   add_executable(fio_trace tools/trace/main.cpp)
-  target_link_libraries(fio_trace PRIVATE pcms_fusion MPI::MPI_CXX)
+  target_link_libraries(fio_trace PRIVATE pcms_fusion MPI::MPI_CXX
+                                          adios2::cxx11_mpi)
   install(TARGETS fio_trace)
+  install(PROGRAMS tools/trace/plot_trace.py TYPE BIN)
 endif()
 
 if(PROJECT_IS_TOP_LEVEL)
