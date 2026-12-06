@@ -1130,6 +1130,11 @@ private:
   // The native quantity of `quantity` with `options`.
   NativeQuantity Build(Quantity quantity, const Options& options) const
   {
+    if (options.species && !NeedsSpecies(quantity)) {
+      throw InvalidOptionError("pcms::fusion: \"" +
+                               std::string(Name(quantity)) +
+                               "\" does not take the species option");
+    }
     if (std::ranges::none_of(quantities_, [quantity](const auto& info) {
           return info.quantity == quantity;
         })) {

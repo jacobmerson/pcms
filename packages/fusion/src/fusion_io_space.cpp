@@ -87,6 +87,18 @@ series_type FusionIOSeries(Series series)
   throw InvalidOptionError("pcms::fusion: unknown series");
 }
 
+std::string_view FormatName(Format format)
+{
+  switch (format) {
+    case Format::M3DC1: return "M3D-C1";
+    case Format::GEQDSK: return "geqdsk";
+    case Format::GATO: return "GATO";
+    case Format::MARS: return "MARS";
+    case Format::GPEC: return "GPEC";
+  }
+  return "unknown";
+}
+
 const QuantityEntry& EntryOf(Quantity quantity)
 {
   for (const auto& entry : QuantityTable) {
@@ -668,20 +680,32 @@ private:
     source_->RequireProvided(quantity);
     fio_option_list fio_options;
     source_->Get().get_field_options(&fio_options);
+    // fio_option_list::set_option: 1 if the source does not take the option,
+    // 2 if the value is of another type
+    const auto set = [&](const char* name, int option, const auto& value) {
+      const int status = fio_options.set_option(option, value);
+      if (status != 0) {
+        throw InvalidOptionError(
+          "pcms::fusion: the " + std::string(name) + " option " +
+          (status == 1 ? "is not supported" : "has the wrong type") +
+          " for \"" + std::string(Name(quantity)) + "\" of " +
+          std::string(FormatName(source_->GetFormat())) + " sources");
+      }
+    };
     if (options.timeslice) {
-      fio_options.set_option(FIO_TIMESLICE, *options.timeslice);
+      set("timeslice", FIO_TIMESLICE, *options.timeslice);
     }
     if (options.part) {
-      fio_options.set_option(FIO_PART, FusionIOPart(*options.part));
+      set("part", FIO_PART, FusionIOPart(*options.part));
     }
     if (options.species) {
-      fio_options.set_option(FIO_SPECIES, FusionIOSpecies(*options.species));
+      set("species", FIO_SPECIES, FusionIOSpecies(*options.species));
     }
     if (options.linear_scale) {
-      fio_options.set_option(FIO_LINEAR_SCALE, *options.linear_scale);
+      set("linear_scale", FIO_LINEAR_SCALE, *options.linear_scale);
     }
     if (options.phase) {
-      fio_options.set_option(FIO_PHASE, *options.phase);
+      set("phase", FIO_PHASE, *options.phase);
     }
     return source_->GetField(quantity, fio_options);
   }

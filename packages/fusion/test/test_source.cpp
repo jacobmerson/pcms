@@ -371,3 +371,52 @@ TEST_CASE("pcms::fusion errors name their category")
     });
   }
 }
+
+TEST_CASE("pcms::fusion sources reject options they do not take")
+{
+  using pcms::fusion::Format;
+  using pcms::fusion::InvalidOptionError;
+  const auto geqdsk = pcms::fusion::Open(Format::GEQDSK, GeqdskFile);
+  // geqdsk sources take no options: the defaults, but no explicit phase
+  REQUIRE_NOTHROW(geqdsk->CreateFunction(Quantity::PoloidalFlux));
+  REQUIRE_THROWS_AS(
+    geqdsk->CreateFunction(Quantity::PoloidalFlux, {.phase = 0.5}),
+    InvalidOptionError);
+  REQUIRE_THROWS_WITH(
+    geqdsk->CreateFunction(Quantity::MagneticField, {.phase = 0.5}),
+    ContainsSubstring("phase option is not supported") &&
+      ContainsSubstring("magnetic field") && ContainsSubstring("geqdsk"));
+  const auto wrapped = pcms::fusion::Open(Format::M3DC1, M3DC1File,
+                                          pcms::fusion::Evaluation::FusionIO);
+  REQUIRE_NOTHROW(
+    wrapped->CreateFunction(Quantity::MagneticField,
+                            {.timeslice = 1, .linear_scale = 2., .phase = 1.}));
+#ifdef PCMS_FUSION_ENABLE_NATIVE
+  const auto native = pcms::fusion::Open(Format::M3DC1, M3DC1File,
+                                         pcms::fusion::Evaluation::Native);
+  REQUIRE_THROWS_AS(
+    native->CreateFunction(Quantity::PoloidalFlux,
+                           {.species = pcms::fusion::Species::MainIon}),
+    InvalidOptionError);
+  REQUIRE_THROWS_WITH(native->CreateFunction(Quantity::Density),
+                      ContainsSubstring("species"));
+  REQUIRE_THROWS_AS(native->CreateFunction(Quantity::Density),
+                    InvalidOptionError);
+  // phase on every quantity; linear_scale of the equilibrium is ignored, as
+  // in 1.x
+  REQUIRE_NOTHROW(native->CreateFunction(Quantity::FluidVelocity,
+                                         {.timeslice = 1, .phase = 1.}));
+  const auto equilibrium = EvaluateAt(
+    native->CreateFunction(Quantity::PoloidalFlux,
+                           {.part = pcms::fusion::Part::Equilibrium}),
+    M3DC1Points);
+  const auto scaled =
+    EvaluateAt(native->CreateFunction(
+                 Quantity::PoloidalFlux,
+                 {.part = pcms::fusion::Part::Equilibrium, .linear_scale = 5.}),
+               M3DC1Points);
+  for (size_t i = 0; i < equilibrium.extent(0); ++i) {
+    REQUIRE(scaled(i, 0) == equilibrium(i, 0));
+  }
+#endif
+}

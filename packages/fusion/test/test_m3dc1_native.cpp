@@ -725,9 +725,7 @@ TEST_CASE("M3D-C1 sources are evaluated natively by default")
 {
   // native scalars have Hessians, Fusion-IO 1.x's do not
   const auto has_hessian = [](const pcms::fusion::Source& source) {
-    return source
-      .CreateFunction(Quantity::PoloidalFlux,
-                      {.part = pcms::fusion::Part::Equilibrium})
+    return source.CreateFunction(Quantity::PoloidalFlux)
       .GetSpace()
       .Supports(DifferentialOperator::Hessian);
   };

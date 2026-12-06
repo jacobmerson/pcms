@@ -137,7 +137,8 @@ enum class Series
 };
 
 /// Options for CreateFunction. Unset members keep the source's default;
-/// setting one a source does not support throws.
+/// setting one the source or quantity does not take throws
+/// InvalidOptionError.
 struct Options
 {
   /// Index into Times(); -1 selects the equilibrium.
