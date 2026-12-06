@@ -7,12 +7,15 @@
 #   LINES     field-line counts; default: "4000 40000"
 #   TRANSITS  toroidal transits; default: 20
 #   STEPS     steps per transit; default: 100
+#   WRAPPED   1 to run the wrapped (Fusion-IO 1.x) evaluation, 0 not to;
+#             default: 1 for a host build, 0 for a GPU build (the wrapped
+#             evaluation runs on the host, and ranks sharing a GPU contend)
 # Run it from an empty directory: each case writes its outputs to its own
 # subdirectory. The native runs are one process: on the GPU of a CUDA build,
 # on OMP_NUM_THREADS threads (default: all cores) of an OpenMP build.
 set -euo pipefail
 if [ $# -ne 3 ]; then
-  sed -n '2,12p' "$0"
+  sed -n '2,15p' "$0"
   exit 1
 fi
 FIO=$(realpath "$1")
@@ -21,6 +24,13 @@ DATA=$(realpath "$3")
 NP=${NP:-$(nproc)}
 STEPS=${STEPS:-100}
 TRANSITS=${TRANSITS:-20}
+if [ -z "${WRAPPED:-}" ]; then
+  if ldd "$FIO" | grep -qE 'libcudart|libamdhip|libsycl'; then
+    WRAPPED=0
+  else
+    WRAPPED=1
+  fi
+fi
 
 # run <label> <command...>: the wall time and fio_trace's phase timings
 run() {
@@ -43,8 +53,10 @@ for p in ${LINES:-4000 40000}; do
   echo "=== $p lines, $TRANSITS transits of $STEPS steps; $NP ranks for the CPU runs"
   # one OpenMP thread per rank: more oversubscribe the cores
   run "1x-np$NP-$p" env OMP_NUM_THREADS=1 mpirun -np "$NP" "$TRACE" "${A[@]}"
-  run "wrapped-np$NP-$p" env OMP_NUM_THREADS=1 \
-    mpirun -np "$NP" "$FIO" "${A[@]}" -timing
+  if [ "$WRAPPED" = 1 ]; then
+    run "wrapped-np$NP-$p" env OMP_NUM_THREADS=1 \
+      mpirun -np "$NP" "$FIO" "${A[@]}" -timing
+  fi
   run "native-$p" "$FIO" "${A[@]}" -native -timing
   run "native-omegah-$p" env PCMS_FUSION_NATIVE_SEARCH=omega_h \
     "$FIO" "${A[@]}" -native -timing
