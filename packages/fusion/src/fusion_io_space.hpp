@@ -7,6 +7,8 @@
 #include <memory>
 #include <string>
 
+class fio_field;
+
 namespace pcms::fusion::detail
 {
 
@@ -19,23 +21,28 @@ class FusionIOSource;
 std::shared_ptr<FusionIOSource> OpenFusionIOSource(Format format,
                                                    const std::string& filename);
 
-/// The geometry of an open Fusion-IO 1.x file: (R, phi, Z) points, which is
-/// CylindricalRThetaZ (Fusion-IO's (R, phi, Z) is right-handed, so phi is
-/// theta), no entities PCMS can see, and the file's own point location as the
-/// search. Every quantity of the file shares its domain, so one
-/// binding serves them all.
+/// The geometry of a domain of an open Fusion-IO 1.x file: (R, phi, Z)
+/// points, which is CylindricalRThetaZ (Fusion-IO's (R, phi, Z) is
+/// right-handed, so phi is theta), no entities PCMS can see, and the file's
+/// own point location as the search. The quantities on the domain share it,
+/// so one binding serves them all.
 ///
 /// Location at bind (and again on Geometry::Rebind): M3D-C1 sources search
 /// the domain probe's mesh (m3dc1_mesh::in_element, see
 /// FusionIOSource::DomainMesh) under every policy, so OutOfBoundsMode::ERROR
-/// throws at bind for points outside; other formats evaluate the domain
-/// probe under OutOfBoundsMode::FILL only, and under ERROR evaluation reports
-/// the points outside. OutOfBoundsMode::NEAREST_BOUNDARY is not supported.
-/// OwnerHints are ignored: the file's mesh is not a PCMS geometry's.
+/// throws at bind for points outside; otherwise the domain probe is
+/// evaluated under OutOfBoundsMode::FILL only, and under ERROR evaluation
+/// reports the points outside. OutOfBoundsMode::NEAREST_BOUNDARY is not
+/// supported. OwnerHints are ignored: the file's mesh is not a PCMS
+/// geometry's.
 class FusionIOGeometry final : public pcms::Geometry
 {
 public:
-  explicit FusionIOGeometry(std::shared_ptr<FusionIOSource> source);
+  /// @param probe the field whose evaluation locates points in the domain;
+  ///        null for the source's (FusionIOSource::DomainProbe and
+  ///        DomainMesh)
+  explicit FusionIOGeometry(std::shared_ptr<FusionIOSource> source,
+                            std::shared_ptr<fio_field> probe = nullptr);
 
   [[nodiscard]] const std::shared_ptr<const pcms::CoordinateSystem>&
   GetCoordinateSystem() const noexcept override
@@ -49,6 +56,9 @@ public:
     return source_;
   }
 
+  /// The domain probe given at construction; null for the source's.
+  [[nodiscard]] fio_field* DomainProbe() const noexcept { return probe_.get(); }
+
 protected:
   [[nodiscard]] std::shared_ptr<pcms::BoundPoints> BindImpl(
     const pcms::BindRequest& request) const override;
@@ -61,6 +71,7 @@ protected:
 
 private:
   std::shared_ptr<FusionIOSource> source_;
+  std::shared_ptr<fio_field> probe_;
   std::shared_ptr<const pcms::CoordinateSystem> system_;
 };
 

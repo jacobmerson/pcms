@@ -6,7 +6,8 @@
 /// A Source is an open file (or dump) of one code. Its quantities are created
 /// as pcms::Function objects, which are evaluated, differentiated, mapped and
 /// transferred with PCMS. They share the source's geometry, so points bound
-/// once (pcms::QueryPoints on GetGeometry()) serve every quantity. Points are
+/// once (pcms::QueryPoints on GetGeometry()) serve every quantity (GPEC
+/// sources: a geometry per part, see Source::GetGeometry). Points are
 /// (R, phi, Z) cylindrical coordinates
 /// (pcms CylindricalRThetaZ: right-handed, phi is theta), and vector values
 /// are physical cylindrical components. Value bases carry units: readers
@@ -167,7 +168,11 @@ public:
   virtual ~Source() = default;
 
   /// The geometry of the source's functions: bind query points on it once
-  /// and evaluate any of its functions there.
+  /// and evaluate any of its functions there. GPEC sources interpolate the
+  /// equilibrium and the perturbation on grids of their own, so their
+  /// functions are on the geometry of their part (and, for a perturbation,
+  /// of the vacuum or total perturbation): this is the default Part::Total's;
+  /// bind on a function's own (function.GetSpace().GetGeometry()).
   [[nodiscard]] virtual std::shared_ptr<const pcms::Geometry> GetGeometry()
     const = 0;
 
@@ -188,10 +193,10 @@ public:
   [[nodiscard]] virtual std::optional<Real> EvaluateSeries(Series series,
                                                            Real time) const = 0;
 
-  /// The quantity as a function of (R, phi, Z) on GetGeometry(); it holds no
-  /// values in PCMS, so it can be evaluated and used as a transfer source but
-  /// not written. Throws if the source does not provide the quantity or an
-  /// option.
+  /// The quantity as a function of (R, phi, Z) on GetGeometry() (GPEC: on
+  /// its part's geometry); it holds no values in PCMS, so it can be
+  /// evaluated and used as a transfer source but not written. Throws if the
+  /// source does not provide the quantity or an option.
   ///
   /// The bases its evaluators write (PointEvaluator::OutputBasis):
   /// - Value: scalars, or vectors in physical cylindrical components

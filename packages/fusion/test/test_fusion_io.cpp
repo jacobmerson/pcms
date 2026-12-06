@@ -17,8 +17,11 @@
 #include <pcms/transfer/interpolator.hpp>
 #include <pcms/eqdsk/eqdsk.hpp>
 #include "test_utils.hpp"
+#include <unistd.h>
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <numbers>
 #include <string>
@@ -531,4 +534,127 @@ TEST_CASE("Fusion-IO gradients")
       }
     }
   }
+}
+
+namespace
+{
+
+// A synthetic GPEC case in a temporary directory: the equilibrium field
+// (gpec_eqbrzphi_n1.out) on a 12 x 12 R-Z grid, and the total perturbation
+// (gpec_brzphi_n1.out, n = 1) on a 6 x 6 grid inside it. Values are linear
+// in the sum of the grid indices.
+class GpecCase
+{
+public:
+  GpecCase()
+    : dir_(std::filesystem::temp_directory_path() /
+           ("pcms_fusion_gpec_" + std::to_string(::getpid())))
+  {
+    std::filesystem::create_directories(dir_);
+    Write("gpec_eqbrzphi_n1.out", 12, 1.0, -0.55, false);
+    Write("gpec_brzphi_n1.out", 6, 1.3, -0.25, true);
+  }
+  GpecCase(const GpecCase&) = delete;
+  GpecCase& operator=(const GpecCase&) = delete;
+  ~GpecCase() { std::filesystem::remove_all(dir_); }
+
+  [[nodiscard]] std::string Dir() const { return dir_.string(); }
+
+private:
+  // n x n points spaced 0.1 from (r0, z0): (B_R, B_Z, B_phi), complex for the
+  // perturbation
+  void Write(const std::string& name, int n, Real r0, Real z0,
+             bool perturbation) const
+  {
+    std::ofstream out(dir_ / name);
+    out << " GPEC: synthetic\n v0\n \n   n  =     1\n   nr =   " << n
+        << "  nz =   " << n << "\n \n  l r z b\n";
+    for (int i = 0; i < n; ++i) {
+      for (int j = 0; j < n; ++j) {
+        const Real u = i + j;
+        out << "0 " << r0 + 0.1 * i << " " << z0 + 0.1 * j;
+        if (perturbation) {
+          out << " " << 0.01 * u << " " << 0.002 * u << " " << 0.02 << " "
+              << -0.01 * u << " " << 0.03 - 0.001 * u << " " << 0.005 * u
+              << "\n";
+        } else {
+          out << " " << 0.1 + 0.01 * u << " " << -0.2 + 0.03 * u << " "
+              << 2.0 - 0.05 * u << "\n";
+        }
+      }
+    }
+  }
+
+  std::filesystem::path dir_;
+};
+
+} // namespace
+
+TEST_CASE("GPEC parts have domains of their own")
+{
+  using pcms::fusion::Part;
+  const GpecCase gpec;
+  const auto source =
+    pcms::fusion::Open(pcms::fusion::Format::GPEC, gpec.Dir());
+  auto oracle = pcms::fusion::detail::OpenFusionIOSource(
+    pcms::fusion::Format::GPEC, gpec.Dir());
+  // the middle point is inside the equilibrium's grid, outside the
+  // perturbation's
+  const std::vector<Real> points = {1.5,  0.3, 0.02, 1.2, 0.3,
+                                    0.02, 1.6, 1.0,  -0.1};
+  constexpr Real Fill = -7.0;
+  const auto evaluate = [&](Part part, const std::vector<pcms::LO>& missing) {
+    CAPTURE(static_cast<int>(part));
+    auto b = source->CreateFunction(pcms::fusion::Quantity::MagneticField,
+                                    {.part = part});
+    const auto bound = pcms::fusion::test::Bind(
+      *b.GetSpace().GetGeometry(), points, {pcms::OutOfBoundsMode::FILL, Fill});
+    const auto host_missing = Kokkos::create_mirror_view_and_copy(
+      HostMemorySpace(), bound->MissingPoints());
+    REQUIRE(std::vector<pcms::LO>(host_missing.data(),
+                                  host_missing.data() +
+                                    host_missing.extent(0)) == missing);
+    const auto values = pcms::fusion::test::EvaluateWith(
+      *b.GetSpace().CreatePointEvaluator<Real>(bound), b);
+    fio_option_list options;
+    oracle->Get().get_field_options(&options);
+    options.set_option(FIO_PART, part == Part::Total ? FIO_TOTAL
+                                 : part == Part::Perturbed
+                                   ? FIO_PERTURBED_ONLY
+                                   : FIO_EQUILIBRIUM_ONLY);
+    const auto field =
+      oracle->GetField(pcms::fusion::Quantity::MagneticField, options);
+    for (size_t i = 0; i < 3; ++i) {
+      CAPTURE(i);
+      Real expected[3] = {0., 0., 0.};
+      const bool inside =
+        std::ranges::find(missing, static_cast<pcms::LO>(i)) == missing.end();
+      REQUIRE((field->eval(&points[3 * i], expected) == FIO_SUCCESS) == inside);
+      for (size_t c = 0; c < 3; ++c) {
+        REQUIRE(values(i, c) == (inside ? expected[c] : Fill));
+      }
+    }
+    return b;
+  };
+  const auto total = evaluate(Part::Total, {1});
+  const auto perturbed = evaluate(Part::Perturbed, {1});
+  const auto equilibrium = evaluate(Part::Equilibrium, {});
+  REQUIRE(total.GetSpace().GetGeometry() == source->GetGeometry());
+  REQUIRE(equilibrium.GetSpace().GetGeometry() != source->GetGeometry());
+  REQUIRE(perturbed.GetSpace().GetGeometry() != source->GetGeometry());
+  // a sum of the parts is on the total's domain
+  const std::shared_ptr<const pcms::fusion::Source> shared = source;
+  REQUIRE(pcms::fusion::CreateSum(pcms::fusion::Quantity::MagneticField,
+                                  {{shared, {.part = Part::Equilibrium}},
+                                   {shared, {.part = Part::Perturbed}, 2.}})
+            .GetSpace()
+            .GetGeometry() == source->GetGeometry());
+  // the vacuum perturbation (time slice 0) is not in the case
+  REQUIRE_THROWS_AS(
+    source->CreateFunction(pcms::fusion::Quantity::MagneticField,
+                           {.timeslice = 0, .part = Part::Perturbed}),
+    pcms::fusion::FileError);
+  // under ERROR evaluation reports the point outside
+  REQUIRE_THROWS_WITH(EvaluateAt(total, points),
+                      ContainsSubstring("outside the source's domain"));
 }

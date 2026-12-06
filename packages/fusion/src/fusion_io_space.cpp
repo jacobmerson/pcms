@@ -6,9 +6,12 @@
 #include "m3dc1_native.hpp"
 #endif
 #include <algorithm>
+#include <compare>
 #include <map>
 #include <numbers>
+#include <optional>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -148,7 +151,7 @@ private:
   ValueBasis basis_;
 };
 
-// The query points of a Fusion-IO source located in its domain, with each
+// The query points of a Fusion-IO geometry located in its domain, with each
 // point's Fusion-IO search hint (sizeof_search_hint() bytes per point; for
 // M3D-C1 the element to try first). Every evaluator created from the binding
 // shares it.
@@ -168,9 +171,10 @@ class FusionIOBinding final : public HostBoundPoints
 public:
   FusionIOBinding(std::shared_ptr<const Geometry> geometry,
                   const BindRequest& request,
-                  std::shared_ptr<FusionIOSource> source)
+                  std::shared_ptr<FusionIOSource> source, fio_field* probe)
     : HostBoundPoints(std::move(geometry), request),
       source_(std::move(source)),
+      probe_(probe),
       hint_size_(static_cast<size_t>(source_->Get().sizeof_search_hint())),
       hints_(hint_size_ * static_cast<size_t>(NumPoints()), 0)
   {
@@ -182,6 +186,10 @@ public:
   {
     return hint_size_ > 0 ? &hints_[i * hint_size_] : nullptr;
   }
+
+  /// Whether the points were located in the domain; otherwise (under ERROR,
+  /// without a mesh to search) evaluation finds the points outside.
+  [[nodiscard]] bool Located() const noexcept { return located_; }
 
 protected:
   void RebindImpl() override
@@ -197,13 +205,15 @@ protected:
 private:
   // Locates the points: M3D-C1 sources search the domain probe's mesh, which
   // finds the points and elements the probe's evaluation would without
-  // evaluating it, and leaves each point's element in its hint; other formats
-  // evaluate the probe under FILL. The fields of a source share its domain,
-  // so the result holds for every quantity.
+  // evaluating it, and leaves each point's element in its hint; otherwise
+  // the probe is evaluated under FILL. The result holds for every quantity
+  // on the geometry's domain.
   void Locate()
   {
     const auto n = static_cast<size_t>(NumPoints());
-    if (m3dc1_mesh* mesh = source_->DomainMesh()) {
+    located_ = true;
+    m3dc1_mesh* mesh = probe_ == nullptr ? source_->DomainMesh() : nullptr;
+    if (mesh != nullptr) {
       // The probe's phase is 0, so its phi is the point's.
       Kokkos::View<bool*, HostMemorySpace> inside(
         Kokkos::view_alloc(Kokkos::WithoutInitializing, "fusionio_inside"), n);
@@ -217,9 +227,10 @@ private:
       return;
     }
     if (Policy().mode != OutOfBoundsMode::FILL) {
+      located_ = false;
       return;
     }
-    fio_field& probe = source_->DomainProbe();
+    fio_field& probe = probe_ != nullptr ? *probe_ : source_->DomainProbe();
     std::vector<Real> values(static_cast<size_t>(probe.dimension()));
     Kokkos::View<bool*, HostMemorySpace> inside(
       Kokkos::view_alloc(Kokkos::WithoutInitializing, "fusionio_inside"), n);
@@ -236,6 +247,9 @@ private:
   }
 
   std::shared_ptr<FusionIOSource> source_;
+  // the geometry's domain probe; null for the source's
+  fio_field* probe_;
+  bool located_ = false;
   size_t hint_size_;
   // hint_size_ bytes per point, for the binding's capacity
   mutable std::vector<char> hints_;
@@ -278,6 +292,8 @@ protected:
       for (size_t t = 0; t < terms.size(); ++t) {
         fio_field& field = *terms[t].field;
         Real* values = t == 0 ? row : term_values.data();
+        // some fields add to the values (gpec_magnetic_field's perturbation)
+        std::fill(values, values + columns, Real{0});
         const int status =
           gradient ? field.eval_deriv(&points(i, 0), values, bound_->Hint(i))
                    : field.eval(&points(i, 0), values, bound_->Hint(i));
@@ -302,8 +318,9 @@ private:
     if (status == FIO_OUT_OF_BOUNDS) {
       throw pcms_error(
         "FusionIOGeometry: query point " + std::to_string(i) +
-        (bound_->Policy().mode == OutOfBoundsMode::FILL
-           ? " is outside this quantity's domain but inside the source's"
+        (bound_->Located()
+           ? " is outside this quantity's domain, but its geometry's domain "
+             "probe found it: the probe's and the quantity's domains differ"
            : " is outside the source's domain"));
     }
     if (status != FIO_SUCCESS) {
@@ -485,8 +502,9 @@ std::shared_ptr<FusionIOSource> OpenFusionIOSource(Format format,
   return std::make_shared<FusionIOSource>(format, FusionIOSourcePtr(opened));
 }
 
-FusionIOGeometry::FusionIOGeometry(std::shared_ptr<FusionIOSource> source)
-  : source_(std::move(source))
+FusionIOGeometry::FusionIOGeometry(std::shared_ptr<FusionIOSource> source,
+                                   std::shared_ptr<fio_field> probe)
+  : source_(std::move(source)), probe_(std::move(probe))
 {
   if (source_ == nullptr) {
     throw pcms_error("FusionIOGeometry: source must not be null");
@@ -499,8 +517,8 @@ FusionIOGeometry::FusionIOGeometry(std::shared_ptr<FusionIOSource> source)
 std::shared_ptr<BoundPoints> FusionIOGeometry::BindImpl(
   const BindRequest& request) const
 {
-  return std::make_shared<FusionIOBinding>(shared_from_this(), request,
-                                           source_);
+  return std::make_shared<FusionIOBinding>(shared_from_this(), request, source_,
+                                           probe_.get());
 }
 
 // The quantities of one representation of a Fusion-IO source: Value, and
@@ -574,20 +592,21 @@ std::shared_ptr<const FunctionSpace> CreateFusionIOSpace(
 namespace
 {
 
-/// A Fusion-IO 1.x source as a pcms::fusion::Source: one geometry, and a space
-/// per representation of its quantities, created on first use.
+/// A Fusion-IO 1.x source as a pcms::fusion::Source: a geometry per domain
+/// and a space per domain and representation of its quantities, created on
+/// first use.
 class FusionIOFileSource final : public Source
 {
 public:
   explicit FusionIOFileSource(std::shared_ptr<FusionIOSource> source)
-    : source_(std::move(source)),
-      geometry_(std::make_shared<FusionIOGeometry>(source_))
+    : source_(std::move(source))
   {
   }
 
+  /// The geometry of the functions created without options.
   [[nodiscard]] std::shared_ptr<const Geometry> GetGeometry() const override
   {
-    return geometry_;
+    return DomainGeometry(DomainOf({SumTerm{}}));
   }
 
   [[nodiscard]] std::vector<QuantityInfo> Quantities() const override
@@ -663,17 +682,86 @@ public:
     for (const auto& term : terms) {
       fields.push_back({Field(quantity, term.options), term.weight});
     }
+    const Domain domain = DomainOf(terms);
     const int num_components = NumComponents(quantity);
-    return Space(num_components,
+    return Space(domain, num_components,
                  ProvidesDerivatives(source_->GetFormat(), quantity))
       ->CreateFunction<Real>(
         Metadata(quantity),
         std::make_unique<FusionIOQuantityData>(
           FusionIOQuantity{source_, std::move(fields)},
-          QuantityBasis(quantity, geometry_->GetCoordinateSystem())));
+          QuantityBasis(quantity,
+                        DomainGeometry(domain)->GetCoordinateSystem())));
   }
 
 private:
+  // The domain of fields. GPEC's equilibrium and perturbation interpolate on
+  // grids of their own (gpec_magnetic_field::eval), so its domains are the
+  // part's (a sum's: Total, the intersection, if the parts differ) and,
+  // for a perturbation, whether it is the vacuum field (time slice 0) or the
+  // total; the fields of every other format share one domain.
+  struct Domain
+  {
+    Part part = Part::Total;
+    bool vacuum = false;
+
+    auto operator<=>(const Domain&) const = default;
+  };
+
+  [[nodiscard]] Domain DomainOf(const std::vector<SumTerm>& terms) const
+  {
+    if (source_->GetFormat() != Format::GPEC) {
+      return {};
+    }
+    fio_option_list defaults;
+    source_->Get().get_field_options(&defaults);
+    int default_timeslice = 0;
+    defaults.get_option(FIO_TIMESLICE, &default_timeslice);
+    bool equilibrium = false;
+    bool perturbed = false;
+    std::optional<bool> vacuum;
+    for (const auto& term : terms) {
+      const Part part = term.options.part.value_or(Part::Total);
+      equilibrium = equilibrium || part != Part::Perturbed;
+      if (part == Part::Equilibrium) {
+        continue;
+      }
+      perturbed = true;
+      const bool term_vacuum =
+        term.options.timeslice.value_or(default_timeslice) == 0;
+      if (vacuum && *vacuum != term_vacuum) {
+        throw UnsupportedError(
+          "pcms::fusion::CreateSum: the vacuum and the total perturbation "
+          "of GPEC sources are on different grids");
+      }
+      vacuum = term_vacuum;
+    }
+    return {equilibrium && perturbed ? Part::Total
+            : equilibrium            ? Part::Equilibrium
+                                     : Part::Perturbed,
+            vacuum.value_or(false)};
+  }
+
+  // The geometry of a domain: for GPEC, whose domains differ, probed with
+  // the domain's magnetic field.
+  const std::shared_ptr<const FusionIOGeometry>& DomainGeometry(
+    const Domain& domain) const
+  {
+    auto& geometry = geometries_[domain];
+    if (geometry == nullptr) {
+      std::shared_ptr<fio_field> probe;
+      if (source_->GetFormat() == Format::GPEC) {
+        fio_option_list options;
+        source_->Get().get_field_options(&options);
+        options.set_option(FIO_PART, FusionIOPart(domain.part));
+        options.set_option(FIO_TIMESLICE, domain.vacuum ? 0 : 1);
+        probe = source_->GetField(Quantity::MagneticField, options);
+      }
+      geometry = std::make_shared<FusionIOGeometry>(source_, std::move(probe));
+    }
+    return geometry;
+  }
+
   // The source's field of a quantity with `options`.
   FusionIOFieldPtr Field(Quantity quantity, const Options& options) const
   {
@@ -710,21 +798,24 @@ private:
     return source_->GetField(quantity, fio_options);
   }
 
-  // The space of a representation: component count and whether Fusion-IO
-  // provides the derivatives.
-  const std::shared_ptr<const FunctionSpace>& Space(int num_components,
+  // The space of a representation on a domain: component count and whether
+  // Fusion-IO provides the derivatives.
+  const std::shared_ptr<const FunctionSpace>& Space(const Domain& domain,
+                                                    int num_components,
                                                     bool derivatives) const
   {
-    auto& space = spaces_[{num_components, derivatives}];
+    auto& space = spaces_[{domain, num_components, derivatives}];
     if (space == nullptr) {
-      space = CreateFusionIOSpace(geometry_, num_components, derivatives);
+      space = CreateFusionIOSpace(DomainGeometry(domain), num_components,
+                                  derivatives);
     }
     return space;
   }
 
   std::shared_ptr<FusionIOSource> source_;
-  std::shared_ptr<const FusionIOGeometry> geometry_;
-  mutable std::map<std::pair<int, bool>, std::shared_ptr<const FunctionSpace>>
+  mutable std::map<Domain, std::shared_ptr<const FusionIOGeometry>> geometries_;
+  mutable std::map<std::tuple<Domain, int, bool>,
+                   std::shared_ptr<const FunctionSpace>>
     spaces_;
 };
 
