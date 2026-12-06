@@ -2,7 +2,7 @@
 #define PCMS_EQDSK_EQDSK_HPP
 
 // EQDSK equilibria as PCMS functions. This API is expected to move to
-// FusionIO 2.0, whose core evaluation is the spline below.
+// pcms::fusion, whose core evaluation is the spline below.
 
 #include "pcms/backends/uniform_grid/geometry.hpp"
 #include "pcms/field/field.hpp"
