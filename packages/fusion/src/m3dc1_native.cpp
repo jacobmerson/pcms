@@ -445,9 +445,15 @@ protected:
 
   [[nodiscard]] bool UnsharedImpl() const noexcept override
   {
+    // elements_ is point_elements_ when every point is found
+    const int own_elements =
+      elements_.data() == point_elements_.data() && elements_.data() != nullptr
+        ? 2
+        : 1;
     return rz_.use_count() <= 1 && plane_rz_.use_count() <= 1 &&
            phi_.use_count() <= 1 && plane_bound_.use_count() <= 1 &&
-           elements_.use_count() <= 1 && point_elements_.use_count() <= 1;
+           elements_.use_count() <= own_elements &&
+           point_elements_.use_count() <= own_elements;
   }
 
 private:
