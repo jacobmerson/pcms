@@ -8,6 +8,7 @@
 #include <fusion_io.h>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace pcms::fusion::detail
@@ -34,13 +35,22 @@ using FusionIOFieldPtr = std::unique_ptr<fio_field>;
 /// potential and magnetic field; the geqdsk poloidal flux.
 [[nodiscard]] bool ProvidesDerivatives(Format format, Quantity quantity);
 
+/// The "time" attribute of time slice `slice` (-1: the equilibrium) of the
+/// M3D-C1 file at `path`, unscaled, read without loading the slice; nullopt
+/// if the file has no such slice or time.
+/// @throws FileError if the file cannot be opened
+[[nodiscard]] std::optional<Real> ReadM3DC1SliceTime(const std::string& path,
+                                                     int slice);
+
 /// An open Fusion-IO source and the quantities it provides.
 class FusionIOSource
 {
 public:
   /// @param format the format `source` reads
   /// @param source must have cylindrical geometry
-  FusionIOSource(Format format, FusionIOSourcePtr source);
+  /// @param path the file `source` reads
+  FusionIOSource(Format format, FusionIOSourcePtr source,
+                 std::string path = {});
 
   [[nodiscard]] Format GetFormat() const noexcept { return format_; }
 
@@ -58,6 +68,11 @@ public:
   }
 
   [[nodiscard]] bool Provides(Quantity quantity) const;
+
+  /// The time of a time slice (-1: the equilibrium), as 1.x's
+  /// get_slice_time; nullopt if the source has none. M3D-C1 sources read
+  /// it from the file's metadata, without loading the slice.
+  [[nodiscard]] std::optional<Real> SliceTime(int slice) const;
 
   /// Throws, naming the quantities it provides, unless it provides
   /// `quantity`.
@@ -77,6 +92,7 @@ public:
 private:
   Format format_;
   FusionIOSourcePtr source_;
+  std::string path_;
   std::vector<Quantity> quantities_;
   mutable FusionIOFieldPtr probe_;
   mutable std::optional<m3dc1_mesh*> domain_mesh_;

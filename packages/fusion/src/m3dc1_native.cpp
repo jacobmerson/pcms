@@ -1390,11 +1390,12 @@ private:
   {
     fio_source& s = source_->Get();
     const int timeslice = options.timeslice.value_or(0);
-    Real time = 0.;
-    if (s.get_slice_time(timeslice, &time) != FIO_SUCCESS) {
+    const auto slice_time = source_->SliceTime(timeslice);
+    if (!slice_time) {
       throw MissingDataError("pcms::fusion: no time slice " +
                              std::to_string(timeslice));
     }
+    const Real time = *slice_time;
     const auto series = [&](series_type type) {
       fio_series* opened = nullptr;
       const int status = s.get_series(type, &opened);

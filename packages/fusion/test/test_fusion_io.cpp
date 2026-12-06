@@ -17,6 +17,7 @@
 #include <pcms/transfer/interpolator.hpp>
 #include <pcms/eqdsk/eqdsk.hpp>
 #include "test_utils.hpp"
+#include <hdf5.h>
 #include <unistd.h>
 #include <algorithm>
 #include <cmath>
@@ -657,4 +658,62 @@ TEST_CASE("GPEC parts have domains of their own")
   // under ERROR evaluation reports the point outside
   REQUIRE_THROWS_WITH(EvaluateAt(total, points),
                       ContainsSubstring("outside the source's domain"));
+}
+
+TEST_CASE("M3D-C1 slice times are read from the file's metadata")
+{
+  // time_000 has a time but no mesh, time_002 neither, and there is no
+  // time_001
+  const auto path = std::filesystem::temp_directory_path() /
+                    ("pcms_fusion_times_" + std::to_string(::getpid()) + ".h5");
+  {
+    const hid_t file =
+      H5Fcreate(path.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
+    REQUIRE(file >= 0);
+    for (const auto& [name, time] :
+         {std::pair<const char*, Real>{"equilibrium", 0.},
+          std::pair<const char*, Real>{"time_000", 2.5}}) {
+      const hid_t group =
+        H5Gcreate2(file, name, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+      const hid_t space = H5Screate(H5S_SCALAR);
+      const hid_t attribute = H5Acreate2(group, "time", H5T_NATIVE_DOUBLE,
+                                         space, H5P_DEFAULT, H5P_DEFAULT);
+      REQUIRE(H5Awrite(attribute, H5T_NATIVE_DOUBLE, &time) >= 0);
+      H5Aclose(attribute);
+      H5Sclose(space);
+      H5Gclose(group);
+    }
+    H5Gclose(
+      H5Gcreate2(file, "time_002", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
+    H5Fclose(file);
+  }
+  using pcms::fusion::detail::ReadM3DC1SliceTime;
+  REQUIRE(ReadM3DC1SliceTime(path, 0) == 2.5);
+  REQUIRE(ReadM3DC1SliceTime(path, -1) == 0.);
+  REQUIRE_FALSE(ReadM3DC1SliceTime(path, 1).has_value());
+  REQUIRE_FALSE(ReadM3DC1SliceTime(path, 2).has_value());
+  std::filesystem::remove(path);
+  REQUIRE_THROWS_AS(ReadM3DC1SliceTime(path, 0), pcms::fusion::FileError);
+
+  // the example's times are 1.x's
+  auto oracle = pcms::fusion::detail::OpenFusionIOSource(
+    pcms::fusion::Format::M3DC1, M3DC1File);
+  for (const auto evaluation :
+       {pcms::fusion::Evaluation::FusionIO, pcms::fusion::Evaluation::Native}) {
+#ifndef PCMS_FUSION_ENABLE_NATIVE
+    if (evaluation == pcms::fusion::Evaluation::Native) {
+      continue;
+    }
+#endif
+    const auto times =
+      pcms::fusion::Open(pcms::fusion::Format::M3DC1, M3DC1File, evaluation)
+        ->Times();
+    REQUIRE(times.size() == 2);
+    for (int i = 0; i < 2; ++i) {
+      Real expected = 0.;
+      REQUIRE(oracle->Get().get_slice_time(i, &expected) == FIO_SUCCESS);
+      REQUIRE(times[i] == expected);
+    }
+    REQUIRE(times[1] > 0.);
+  }
 }

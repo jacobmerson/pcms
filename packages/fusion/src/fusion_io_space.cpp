@@ -2,11 +2,13 @@
 #include "fusion_io_source.hpp"
 #include "host_evaluation.hpp"
 #include "quantity.hpp"
+#include <hdf5.h>
 #ifdef PCMS_FUSION_ENABLE_NATIVE
 #include "m3dc1_native.hpp"
 #endif
 #include <algorithm>
 #include <compare>
+#include <cstdio>
 #include <map>
 #include <numbers>
 #include <optional>
@@ -111,6 +113,28 @@ const QuantityEntry& EntryOf(Quantity quantity)
   }
   throw InvalidOptionError("pcms::fusion: unknown quantity");
 }
+
+// An HDF5 identifier, closed with `close` (H5Fclose, H5Gclose, ...) unless
+// negative.
+class H5Id
+{
+public:
+  H5Id(hid_t id, herr_t (*close)(hid_t)) noexcept : id_(id), close_(close) {}
+  H5Id(const H5Id&) = delete;
+  H5Id& operator=(const H5Id&) = delete;
+  ~H5Id()
+  {
+    if (id_ >= 0) {
+      close_(id_);
+    }
+  }
+
+  [[nodiscard]] hid_t Get() const noexcept { return id_; }
+
+private:
+  hid_t id_;
+  herr_t (*close_)(hid_t);
+};
 
 // A field of a source read with its options, and its weight in a sum.
 struct FusionIOTerm
@@ -362,8 +386,45 @@ bool ProvidesDerivatives(Format format, Quantity quantity)
   return false;
 }
 
-FusionIOSource::FusionIOSource(Format format, FusionIOSourcePtr source)
-  : format_(format), source_(std::move(source))
+std::optional<Real> ReadM3DC1SliceTime(const std::string& path, int slice)
+{
+  const H5Id file(H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT), H5Fclose);
+  if (file.Get() < 0) {
+    throw FileError("pcms::fusion: could not open " + path);
+  }
+  // m3dc1_file::time_name
+  char name[32];
+  if (slice < 0) {
+    std::snprintf(name, sizeof(name), "equilibrium");
+  } else {
+    std::snprintf(name, sizeof(name), "time_%03d", slice);
+  }
+  if (H5Lexists(file.Get(), name, H5P_DEFAULT) <= 0) {
+    return std::nullopt;
+  }
+  // an external link's file may be missing
+  hid_t group_id = -1;
+  H5E_BEGIN_TRY
+  {
+    group_id = H5Gopen2(file.Get(), name, H5P_DEFAULT);
+  }
+  H5E_END_TRY;
+  const H5Id group(group_id, H5Gclose);
+  if (group.Get() < 0 || H5Aexists(group.Get(), "time") <= 0) {
+    return std::nullopt;
+  }
+  const H5Id attribute(H5Aopen(group.Get(), "time", H5P_DEFAULT), H5Aclose);
+  Real time = 0.;
+  if (attribute.Get() < 0 ||
+      H5Aread(attribute.Get(), H5T_NATIVE_DOUBLE, &time) < 0) {
+    return std::nullopt;
+  }
+  return time;
+}
+
+FusionIOSource::FusionIOSource(Format format, FusionIOSourcePtr source,
+                               std::string path)
+  : format_(format), source_(std::move(source)), path_(std::move(path))
 {
   // Points are passed to Fusion-IO as (R, phi, Z), which only holds for
   // cylindrical sources.
@@ -386,6 +447,21 @@ FusionIOSource::FusionIOSource(Format format, FusionIOSourcePtr source)
 bool FusionIOSource::Provides(Quantity quantity) const
 {
   return std::ranges::find(quantities_, quantity) != quantities_.end();
+}
+
+std::optional<Real> FusionIOSource::SliceTime(int slice) const
+{
+  if (const auto* m3dc1 = dynamic_cast<const m3dc1_source*>(source_.get());
+      m3dc1 != nullptr && !path_.empty()) {
+    // m3dc1_source::get_slice_time's scaling
+    const auto time = ReadM3DC1SliceTime(path_, slice);
+    return time ? std::optional<Real>(*time * m3dc1->t0) : std::nullopt;
+  }
+  Real time = 0.;
+  if (source_->get_slice_time(slice, &time) != FIO_SUCCESS) {
+    return std::nullopt;
+  }
+  return time;
 }
 
 void FusionIOSource::RequireProvided(Quantity quantity) const
@@ -499,7 +575,8 @@ std::shared_ptr<FusionIOSource> OpenFusionIOSource(Format format,
     throw FileError("pcms::fusion::Open: could not open '" + filename +
                     "' (Fusion-IO error " + std::to_string(status) + ")");
   }
-  return std::make_shared<FusionIOSource>(format, FusionIOSourcePtr(opened));
+  return std::make_shared<FusionIOSource>(format, FusionIOSourcePtr(opened),
+                                          filename);
 }
 
 FusionIOGeometry::FusionIOGeometry(std::shared_ptr<FusionIOSource> source,
@@ -620,15 +697,16 @@ public:
 
   [[nodiscard]] std::vector<Real> Times() const override
   {
-    fio_source& source = source_->Get();
     int num_timeslices = 0;
-    if (source.get_int_parameter(FIO_NUM_TIMESLICES, &num_timeslices) !=
+    if (source_->Get().get_int_parameter(FIO_NUM_TIMESLICES, &num_timeslices) !=
         FIO_SUCCESS) {
       return {};
     }
     std::vector<Real> times(num_timeslices);
     for (int i = 0; i < num_timeslices; ++i) {
-      if (source.get_slice_time(i, &times[i]) != FIO_SUCCESS) {
+      const auto time = source_->SliceTime(i);
+      times[i] = time.value_or(0.);
+      if (!time) {
         throw MissingDataError(
           "pcms::fusion: could not read the time of time slice " +
           std::to_string(i));
